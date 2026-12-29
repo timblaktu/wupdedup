@@ -381,8 +381,52 @@ async fn test_scan_with_symlinks() -> Result<()> {
 
     context.scan_tree().await?;
 
-    // Should handle symlinks appropriately
-    assert!(context.file_count > 0);
+    // Only the two regular files are indexed; the file symlink and the
+    // directory symlink are skipped (lstat type), and the walk does not
+    // descend into the linked directory.
+    assert_eq!(context.file_count, 2);
+    assert!(fixture.verify_in_db("original.txt")?);
+    assert!(fixture.verify_in_db("dir/nested.txt")?);
+    assert!(!fixture.verify_in_db("link_to_original.txt")?);
+    assert!(!fixture.verify_in_db("link_to_dir")?);
+    assert!(!fixture.verify_in_db("link_to_dir/nested.txt")?);
+    assert_eq!(fixture.count_db_files()?, 2);
+
+    Ok(())
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_scan_refuses_overlapping_roots_in_same_bucket() -> Result<()> {
+    let fixture = TestFixture::new()?.with_db()?;
+    fixture.create_file("a.txt", b"a")?;
+    fixture.create_file("sub/b.txt", b"b")?;
+
+    let scan = |root: std::path::PathBuf| {
+        let db = fixture.db.as_ref().unwrap();
+        let strategy = Arc::new(LocalStrategy::new(wupdedup::config::LocalConfig {
+            root_path: root,
+        }));
+        let mut context = StorageStrategyContext::new(strategy, "test".to_string());
+        context.set_bucket(db.bucket("test").unwrap());
+        async move { context.scan_tree().await }
+    };
+
+    scan(fixture.root_path.clone()).await?;
+    // Rescanning the same root is fine.
+    scan(fixture.root_path.clone()).await?;
+
+    // A nested root in the same bucket is refused.
+    let err = scan(fixture.root_path.join("sub")).await.unwrap_err();
+    assert!(err.to_string().contains("overlaps"), "{err}");
+
+    // So is a parent root.
+    let err = scan(fixture.root_path.parent().unwrap().to_path_buf())
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("overlaps"), "{err}");
+
+    assert_eq!(fixture.count_db_files()?, 2);
 
     Ok(())
 }

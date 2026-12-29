@@ -30,6 +30,9 @@ impl TestFixture {
         let db_path = temp_dir.path().join("test.db");
 
         fs::create_dir_all(&root_path)?;
+        // Scans store canonical keys; use the canonical root so expected keys
+        // match on systems where the temp dir path contains a symlink.
+        let root_path = fs::canonicalize(&root_path)?;
 
         Ok(Self {
             temp_dir,

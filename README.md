@@ -45,24 +45,26 @@ wupdedup --log-level debug scan --local /path/to/directory
 # Show duplicate files without taking action
 wupdedup dedupe --show-only
 
+# Report what a strategy would do (the default: nothing is changed without --yes)
+wupdedup dedupe --strategy delete
+
 # Delete duplicates (keeps first file alphabetically)
-wupdedup dedupe --strategy delete --auto
+wupdedup dedupe --strategy delete --yes
 
 # Move duplicates to a directory
-wupdedup dedupe --strategy move --target-dir /path/to/duplicates --auto
+wupdedup dedupe --strategy move --target-dir /path/to/duplicates --yes
 
 # Archive duplicates (preserves directory structure)
-wupdedup dedupe --strategy archive --target-dir /path/to/archive --auto
+wupdedup dedupe --strategy archive --target-dir /path/to/archive --yes
 
-# Create symlinks to original (Unix only)
-wupdedup dedupe --strategy symlink --auto
+# Replace duplicates with symlinks to the kept file (Unix only)
+wupdedup dedupe --strategy symlink --yes
 
 # Dry run - preview changes without applying them
-wupdedup dedupe --strategy delete --dry-run --auto
-
-# Interactive mode (prompts for each duplicate)
-wupdedup dedupe --strategy delete
+wupdedup dedupe --strategy delete --dry-run
 ```
+
+There is no interactive prompt: `--yes` applies the strategy to every duplicate group. `dedupe` exits non-zero if any action fails.
 
 ### View statistics
 

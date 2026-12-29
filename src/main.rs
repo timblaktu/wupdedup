@@ -58,9 +58,10 @@ enum Commands {
         #[arg(long)]
         target_dir: Option<String>,
 
-        /// Automatically confirm all actions
+        /// Apply the strategy. Without this flag dedupe only reports what it
+        /// would do; nothing on disk is changed.
         #[arg(long)]
-        auto: bool,
+        yes: bool,
 
         /// Perform a dry run (preview changes without applying)
         #[arg(long)]
@@ -122,10 +123,10 @@ async fn main() -> Result<()> {
                 show_only,
                 strategy,
                 target_dir,
-                auto,
+                yes,
                 dry_run,
             } => {
-                run_dedupe(&config, show_only, strategy, target_dir, auto, dry_run).await?;
+                run_dedupe(&config, show_only, strategy, target_dir, yes, dry_run).await?;
             }
             Commands::Stats => {
                 show_stats(&config).await?;
@@ -182,7 +183,7 @@ async fn run_dedupe(
     show_only: bool,
     strategy: Option<Strategy>,
     target_dir: Option<String>,
-    auto: bool,
+    yes: bool,
     dry_run: bool,
 ) -> Result<()> {
     info!("Starting deduplication analysis");
@@ -276,11 +277,15 @@ async fn run_dedupe(
                 }
             };
 
-            let engine = dedupe::DedupeEngine::new(dedupe_strategy, dry_run, auto);
+            // Report-only unless the user explicitly opted in with --yes.
+            let report_only = !yes && !dry_run;
+            let engine = dedupe::DedupeEngine::new(dedupe_strategy, dry_run || report_only);
 
             println!("\n=== Applying Deduplication ===");
             if dry_run {
                 println!("[DRY RUN MODE - No files will be modified]");
+            } else if report_only {
+                println!("[REPORT ONLY - No files will be modified; pass --yes to apply]");
             }
 
             let mut total_result = dedupe::DedupeResult::default();
@@ -296,18 +301,17 @@ async fn run_dedupe(
                 let duplicates = bucket.find_duplicates()?;
 
                 for (hash, file_keys) in duplicates {
-                    // Get the actual file data from the bucket and extract paths
-                    let mut paths: Vec<PathBuf> = Vec::new();
+                    // Load the index records; the engine re-checks each one
+                    // against the disk before acting.
+                    let mut records: Vec<FileInfo> = Vec::new();
 
                     for key in &file_keys {
-                        // Get the file data from the bucket
-                        if let Ok(Some(data)) = bucket.get(key) {
-                            // Deserialize FileInfo to get the actual path
-                            match serde_json::from_slice::<FileInfo>(&data) {
+                        match bucket.get(key) {
+                            Ok(Some(data)) => match serde_json::from_slice::<FileInfo>(&data) {
                                 Ok(file_info) => {
-                                    // Only process local files that exist
-                                    if file_info.path.exists() {
-                                        paths.push(file_info.path);
+                                    // lstat: a dangling symlink still counts as present
+                                    if std::fs::symlink_metadata(&file_info.path).is_ok() {
+                                        records.push(file_info);
                                     } else {
                                         warn!("File no longer exists: {:?}", file_info.path);
                                     }
@@ -318,35 +322,52 @@ async fn run_dedupe(
                                         key, e
                                     );
                                 }
-                            }
+                            },
+                            Ok(None) => warn!("Index entry without a record: '{}'", key),
+                            Err(e) => warn!("Failed to read record '{}': {}", key, e),
                         }
                     }
 
                     // Only process if we have at least 2 existing files
-                    if paths.len() >= 2 {
-                        // Sort paths to ensure consistent ordering (alphabetically)
-                        paths.sort();
-                        debug!("Processing {} duplicates with hash: {}", paths.len(), hash);
-                        if let Ok(result) = engine.process_duplicates(&paths) {
-                            total_result.deleted += result.deleted;
-                            total_result.moved += result.moved;
-                            total_result.symlinked += result.symlinked;
-                            total_result.archived += result.archived;
-                            total_result.skipped += result.skipped;
-                            total_result.space_freed += result.space_freed;
+                    if records.len() >= 2 {
+                        // Sort by path for a deterministic kept file
+                        records.sort_by(|a, b| a.path.cmp(&b.path));
+                        debug!(
+                            "Processing {} duplicates with hash: {}",
+                            records.len(),
+                            hash
+                        );
+                        match engine.process_duplicates(&records) {
+                            Ok(result) => total_result.merge(result),
+                            Err(e) => {
+                                error!("Failed to process duplicate group {}: {:#}", hash, e);
+                                total_result.failed += records.len() - 1;
+                            }
                         }
-                    } else if paths.len() == 1 {
+                    } else if records.len() == 1 {
                         debug!("Only one file remains for hash {}, skipping", hash);
                     }
                 }
             }
 
+            if !total_result.refused.is_empty() {
+                println!("\n=== Refused by safety check ===");
+                for reason in &total_result.refused {
+                    println!("  {}", reason);
+                }
+            }
+
             println!("\n=== Deduplication Complete ===");
             println!("{}", total_result.summary());
+
+            if total_result.failed > 0 {
+                db.close()?;
+                anyhow::bail!("{} dedupe action(s) failed", total_result.failed);
+            }
         } else {
-            println!("\nNote: Use --strategy flag to automatically deduplicate files.");
+            println!("\nNote: Use --strategy to choose an action for duplicates.");
             println!("Available strategies: delete, move, symlink, archive");
-            println!("Use --dry-run to preview changes without applying them.");
+            println!("Without --yes, a strategy only reports what it would do.");
         }
     }
 

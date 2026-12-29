@@ -1,4 +1,4 @@
-use anyhow::Result;
+use anyhow::{Context, Result};
 use async_trait::async_trait;
 use reqwest::{Client, header};
 use serde::{Deserialize, Serialize};
@@ -44,9 +44,12 @@ pub struct ImagesResponse {
     pub images: Vec<AlbumImage>,
 }
 
+const API_BASE: &str = "https://api.smugmug.com/api/v2";
+
 pub struct SmugMugStrategy {
     config: SmugMugConfig,
     client: Client,
+    base_url: String,
 }
 
 impl SmugMugStrategy {
@@ -62,7 +65,11 @@ impl SmugMugStrategy {
             .build()
             .map_err(|e| anyhow::anyhow!("Failed to create HTTP client: {}", e))?;
 
-        Ok(Self { config, client })
+        Ok(Self {
+            config,
+            client,
+            base_url: API_BASE.to_string(),
+        })
     }
 
     async fn authenticate(&self) -> Result<String> {
@@ -73,10 +80,7 @@ impl SmugMugStrategy {
     }
 
     async fn fetch_albums(&self, auth_token: &str) -> Result<Vec<Album>> {
-        let url = format!(
-            "https://api.smugmug.com/api/v2/user/{}/albums",
-            self.config.api_key
-        );
+        let url = format!("{}/user/{}/albums", self.base_url, self.config.api_key);
 
         let response = self
             .client
@@ -94,7 +98,7 @@ impl SmugMugStrategy {
     }
 
     async fn fetch_images(&self, auth_token: &str, album_id: &str) -> Result<Vec<AlbumImage>> {
-        let url = format!("https://api.smugmug.com/api/v2/album/{}/images", album_id);
+        let url = format!("{}/album/{}/images", self.base_url, album_id);
 
         let response = self
             .client
@@ -125,31 +129,12 @@ impl StorageStrategy for SmugMugStrategy {
         let auth_token = self.authenticate().await?;
         debug!("SmugMug authentication completed");
 
-        // Fetch all albums
-        let albums = match self.fetch_albums(&auth_token).await {
-            Ok(albums) => albums,
-            Err(e) => {
-                warn!(
-                    "Failed to fetch SmugMug albums: {}. Using mock data for development.",
-                    e
-                );
-                // Return mock data for development/testing
-                vec![
-                    Album {
-                        id: "mock_album_1".to_string(),
-                        name: "Mock Album 1".to_string(),
-                        url_path: "/mock/album1".to_string(),
-                        image_count: 5,
-                    },
-                    Album {
-                        id: "mock_album_2".to_string(),
-                        name: "Mock Album 2".to_string(),
-                        url_path: "/mock/album2".to_string(),
-                        image_count: 3,
-                    },
-                ]
-            }
-        };
+        // Fetch all albums. Errors are returned, never replaced by made-up
+        // data: fabricated entries in the real bucket create fake duplicates.
+        let albums = self
+            .fetch_albums(&auth_token)
+            .await
+            .context("Failed to fetch SmugMug albums")?;
 
         info!("Found {} SmugMug albums", albums.len());
         context.node_count = albums.len();
@@ -159,30 +144,10 @@ impl StorageStrategy for SmugMugStrategy {
         for album in &albums {
             debug!("Processing album: {} ({})", album.name, album.id);
 
-            // Fetch images in the album
-            let images = match self.fetch_images(&auth_token, &album.id).await {
-                Ok(images) => images,
-                Err(e) => {
-                    warn!(
-                        "Failed to fetch images for album {}: {}. Using mock data.",
-                        album.id, e
-                    );
-                    // Return mock images for development/testing
-                    (0..album.image_count)
-                        .map(|i| AlbumImage {
-                            id: format!("mock_image_{}_{}", album.id, i),
-                            filename: format!("image_{}.jpg", i),
-                            caption: Some(format!("Mock image {} in {}", i, album.name)),
-                            keywords: Some(vec!["mock".to_string(), "test".to_string()]),
-                            md5: Some(format!("{:032x}", i)),
-                            size: Some(1024 * (i as u64 + 1)),
-                            width: Some(1920),
-                            height: Some(1080),
-                            last_updated: Some("2024-01-01T00:00:00Z".to_string()),
-                        })
-                        .collect()
-                }
-            };
+            let images = self
+                .fetch_images(&auth_token, &album.id)
+                .await
+                .with_context(|| format!("Failed to fetch images for album {}", album.id))?;
 
             debug!("Found {} images in album {}", images.len(), album.name);
 
@@ -193,7 +158,7 @@ impl StorageStrategy for SmugMugStrategy {
                     let file_info = FileInfo {
                         path: format!("{}/{}", album.url_path, image.filename),
                         size: image.size.unwrap_or(0),
-                        hash: image.md5.clone().unwrap_or_else(|| "unknown".to_string()),
+                        hash: image.md5.clone().unwrap_or_default(),
                         mime_type: "image/jpeg".to_string(), // Assume JPEG for now
                         modified: image
                             .last_updated
@@ -202,8 +167,10 @@ impl StorageStrategy for SmugMugStrategy {
                     };
 
                     // Create metadata for indexing
+                    // An image without an MD5 is not hash-indexed: a shared
+                    // placeholder would put all of them in one duplicate group.
                     let metadata = FileMetadata {
-                        hash: Some(file_info.hash.clone()),
+                        hash: image.md5.clone(),
                         size: Some(file_info.size),
                         file_type: Some(file_info.mime_type.clone()),
                     };
@@ -267,19 +234,67 @@ mod tests {
         assert_eq!(strategy.config.api_key, config.api_key);
     }
 
+    /// Local HTTP server that answers every request with `status_line` and
+    /// an empty body. Keeps the tests off the network.
+    fn local_server(status_line: &'static str) -> String {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { break };
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf);
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 {status_line}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+            }
+        });
+        format!("http://{addr}/api/v2")
+    }
+
+    fn local_strategy(base_url: String) -> SmugMugStrategy {
+        SmugMugStrategy {
+            config: create_test_config(),
+            client: Client::builder().no_proxy().build().unwrap(),
+            base_url,
+        }
+    }
+
     #[tokio::test]
-    async fn test_smugmug_scan_with_mock_data() {
-        let config = create_test_config();
-        let strategy = Arc::new(SmugMugStrategy::new(config).unwrap());
-        let mut context = StorageStrategyContext::new(strategy.clone(), "smugmug".to_string());
+    async fn test_smugmug_scan_error_is_returned_not_mocked() {
+        use crate::db::DB;
+        use tempfile::tempdir;
 
-        // Should complete without error and return mock data
-        let result = context.scan_tree().await;
-        assert!(result.is_ok());
+        let temp_dir = tempdir().unwrap();
+        let db = DB::init(temp_dir.path().join("test.db").to_str().unwrap()).unwrap();
 
-        // Mock implementation returns 2 albums with 8 total images
-        assert_eq!(context.file_count, 8); // 5 + 3 images from mock albums
-        assert_eq!(context.node_count, 2); // 2 mock albums
+        let strategy = Arc::new(local_strategy(local_server("401 Unauthorized")));
+        let mut context = StorageStrategyContext::new(strategy, "smugmug".to_string());
+        context.set_bucket(db.bucket("smugmug").unwrap());
+
+        let err = context.scan_tree().await.unwrap_err();
+        assert!(format!("{err:#}").contains("401"), "{err:#}");
+
+        // Nothing fabricated in the bucket.
+        assert_eq!(context.file_count, 0);
+        assert_eq!(db.bucket("smugmug").unwrap().count().unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn test_smugmug_scan_connection_error_is_returned() {
+        // Bind and drop a listener to get a local port nothing listens on.
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let strategy = Arc::new(local_strategy(format!("http://127.0.0.1:{port}/api/v2")));
+        let mut context = StorageStrategyContext::new(strategy, "smugmug".to_string());
+
+        assert!(context.scan_tree().await.is_err());
+        assert_eq!(context.file_count, 0);
     }
 
     #[test]
@@ -328,46 +343,5 @@ mod tests {
         invalid_config.api_key = "".to_string();
         assert!(!invalid_config.specified());
         assert!(invalid_config.valid().is_err());
-    }
-
-    #[tokio::test]
-    async fn test_smugmug_context_integration() {
-        use crate::db::DB;
-        use tempfile::tempdir;
-
-        let temp_dir = tempdir().unwrap();
-        let db_path = temp_dir.path().join("test.db");
-        let db = DB::init(db_path.to_str().unwrap()).unwrap();
-        let bucket = db.bucket("smugmug_test").unwrap();
-
-        let config = create_test_config();
-        let strategy = Arc::new(SmugMugStrategy::new(config).unwrap());
-        let mut context = StorageStrategyContext::new(strategy, "smugmug".to_string());
-
-        context.set_bucket(bucket);
-        assert!(context.bucket.is_some());
-
-        let result = context.scan_tree().await;
-        assert!(result.is_ok());
-
-        // Verify that mock data was stored in the database
-        // Re-get the bucket to check the count
-        let bucket = db.bucket("smugmug_test").unwrap();
-        let count = bucket.count().unwrap();
-        assert_eq!(count, 8); // 8 mock images should be stored
-    }
-
-    #[tokio::test]
-    async fn test_smugmug_authentication() {
-        let config = create_test_config();
-        let strategy = SmugMugStrategy::new(config).unwrap();
-
-        // Test authentication (returns placeholder token for now)
-        let auth_result = strategy.authenticate().await;
-        assert!(auth_result.is_ok());
-
-        let token = auth_result.unwrap();
-        assert!(token.starts_with("Bearer "));
-        assert!(token.contains("test_access_token"));
     }
 }
