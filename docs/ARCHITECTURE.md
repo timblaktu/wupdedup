@@ -5,12 +5,14 @@ This describes the code as it is. Planned work is listed under [Roadmap](#roadma
 ## Layers
 
 ```
-wupdedup (bin, src/main.rs)  ──► CLI: scan / dedupe / stats, config + CLI overrides
+wupdedup (bin, src/main.rs)  ──► CLI: scan / dedupe / plan / apply / stats, config + CLI overrides
 └─ wupdedup (lib, src/lib.rs)
    ├─ config     ──► defaults < config files < WUPDEDUP_* env; CLI applied by main.rs
-   ├─ storage    ──► Source trait + scan loop; LocalSource; RcloneSource; SmugMug (mock works, real client incomplete)
+   ├─ storage    ──► Source trait + scan loop; LocalSource; RcloneSource (+ Mutator when read_write); SmugMug (mock works, real client incomplete)
    ├─ db         ──► SQLite index: sources, scans, files, hashes
-   ├─ dedupe     ──► safety gate + delete / move / archive / symlink
+   ├─ plan       ──► plan JSON (groups, evidence, stable action ids, review[]) + apply (gate, execute)
+   ├─ journal    ──► separate SQLite file: one row per (plan id, action id), resume + undo data
+   ├─ dedupe     ──► strategies, local safety gate, DedupeEngine (one group through plan/apply)
    ├─ content    ──► MIME type detection (infer + extension fallback)
    ├─ logging    ──► tracing subscriber setup
    └─ profiler   ──► --profile: total run time
@@ -22,17 +24,19 @@ The binary is a thin layer over the library crate; tests, benches and `main.rs` 
 
 ### CLI (`src/main.rs`)
 
-clap derive parser with three commands:
+clap derive parser with five commands:
 
 - `scan [--local PATH] [--smugmug]`: scan every configured source (`--local` sets the local root). Also the default when no command is given.
-- `dedupe [--show-only] [--strategy S] [--target-dir D] [--yes] [--dry-run]`: report duplicate groups per source; with a strategy, run the dedupe engine. Without `--yes` or with `--dry-run` nothing is changed.
+- `dedupe [--show-only] [--strategy S] [--target-dir D] [--yes] [--dry-run]`: report duplicate groups per source; with a strategy, build the plan `plan` would write (in memory) and apply it. Without `--yes` or with `--dry-run` nothing is changed.
+- `plan [--strategy S] [--target-dir D] [--out FILE]`: write the plan JSON (default strategy delete; default output stdout, with logs on stderr).
+- `apply PLAN [--yes]`: re-verify and execute the plan's actions, journaled. Without `--yes` it only reports.
 - `stats`: file count per source.
 
-Global options `--db-file`, `--log-level` and `--profile` override the loaded config only when given. Logging is initialized after the config is loaded.
+Global options `--db-file`, `--journal-file`, `--log-level` and `--profile` override the loaded config only when given. Logging is initialized after the config is loaded.
 
 ### Configuration (`src/config/mod.rs`)
 
-`Config { log_level, db_file, profile: { enabled }, local: Option<{ root_path }>, smugmug: Option<{ api_key, api_secret, access_token, access_token_secret, user_nickname, mock_mode }> }`.
+`Config { log_level, db_file, journal_file: Option, profile: { enabled }, local: Option<{ root_path }>, smugmug: Option<{ api_key, api_secret, access_token, access_token_secret, user_nickname, mock_mode }>, rclone: Vec<{ name, remote, hash_types, config_file, read_write }> }`. `Config::journal_path()` is `journal_file` or `<db_file>.journal.db`.
 
 `Config::load()` loads `.env` from the current directory into the process environment, then calls `Config::load_from(".", None)`, which layers (lowest first): built-in defaults (`DEFAULT_DB_FILE = "wupdedup.db"`), optional `config.*` and `config.local.*` files, and `WUPDEDUP_*` environment variables. After the prefix, `__` separates nesting levels (`WUPDEDUP_LOCAL__ROOT_PATH` -> `local.root_path`). `load_from` accepts an explicit environment map so tests never touch the process environment.
 
@@ -56,13 +60,14 @@ pub trait Source: Send + Sync {
 pub trait Mutator: Send + Sync {
     fn delete(&self, path: &[u8]) -> Result<()>;
     fn move_to(&self, from: &[u8], to: &[u8]) -> Result<()>;  // never overwrites
+    fn delete_batch(&self, paths: &[&[u8]]) -> Vec<Result<()>>; // default: delete per path
 }
 ```
 
 Sources only list and read. `scan::scan_source(&dyn Source, &DB)` is the one place a listing reaches the index: it opens the bucket with `DB::source_bucket(name, kind)` (refusing a bucket of another kind), refuses a scan root that overlaps one already indexed in the bucket, writes each entry through a `ScanWriter`, and prunes unseen rows only when the listing ended without error. An `Err` item in the stream means the listing is incomplete: the rows seen so far are kept, nothing is pruned, the scan is marked aborted and the error is returned. `load_sources(&Config)` builds one source per configured section; the bucket names are `local`, `smugmug` and the `name` of each `[[rclone]]` table. `HashKind` uses rclone's algorithm names (`blake3`, `md5`, `sha1`, `sha256`, others verbatim).
 
 - `local.rs` (`LocalSource`): canonicalizes the root at construction, walks the tree with `walkdir` on its own thread (no symlink following; only regular files by `lstat` type), hashes files in parallel with rayon (BLAKE3 + MD5 + SHA-1 in one read, `hash.rs`), detects the MIME type, records `(dev, inode)`, and streams entries over a bounded channel. `LocalFs` is the local `Mutator`. `FileInfo` is the record the dedupe engine works with (path, size, MIME, BLAKE3 hex, mtime), rebuilt from index rows.
-- `rclone.rs` (`RcloneSource`, `Rclone`): runs the `rclone` binary (from `WUPDEDUP_RCLONE` or PATH; the Nix package wraps a pinned one onto PATH), checks it is >= 1.72 at construction, and always passes `--ask-password=false` and the configured `--config`. `list` streams `rclone lsjson -R --files-only --hash --hash-type ...` line by line from a tokio task; explicit hash types are required because plain `--hash` makes the local backend compute every algorithm (`docs/rclone-analysis-2026.md`). With no `hash_types` configured, the first of md5, sha1, sha256 that `rclone backend features` reports is used. A non-zero rclone exit becomes a final `Err` (incomplete listing, no pruning). Keys are full rclone paths (`remote:dir/file`), so the root is the pruning prefix and keys go back to rclone unchanged; a bare `remote:` root scans the whole bucket. Files without a provider hash are counted as needing a download (not fetched yet); objects of unknown size (-1) are skipped. `open` is `rclone cat`, and the read fails when rclone exits non-zero. Read-only: `mutator()` is None until plan/apply adds rclone mutations.
+- `rclone.rs` (`RcloneSource`, `Rclone`): runs the `rclone` binary (from `WUPDEDUP_RCLONE` or PATH; the Nix package wraps a pinned one onto PATH), checks it is >= 1.72 at construction, and always passes `--ask-password=false` and the configured `--config`. `list` streams `rclone lsjson -R --files-only --hash --hash-type ...` line by line from a tokio task; explicit hash types are required because plain `--hash` makes the local backend compute every algorithm (`docs/rclone-analysis-2026.md`). With no `hash_types` configured, the first of md5, sha1, sha256 that `rclone backend features` reports is used. A non-zero rclone exit becomes a final `Err` (incomplete listing, no pruning). Keys are full rclone paths (`remote:dir/file`), so the root is the pruning prefix and keys go back to rclone unchanged; a bare `remote:` root scans the whole bucket. Files without a provider hash are counted as needing a download (not fetched yet); objects of unknown size (-1) are skipped. `open` is `rclone cat`, and the read fails when rclone exits non-zero. `stat_many(keys, hashes)` looks up a set of keys in one process (`lsjson -R --files-only --no-traverse --files-from-raw -`, paths on stdin, relative to the root): rclone asks the backend for each listed path instead of listing directories, and `complete` is false when rclone exited non-zero (then a missing key proves nothing). `RcloneSource` implements `Mutator`, but `mutator()` returns it only when the `[[rclone]]` table has `read_write = true`: `delete` = `rclone deletefile`; `move_to` = `lsjson --stat` on the target (exit 3/4 = not found, anything there = refuse), `rclone moveto --ignore-existing`, then the source must be gone; targets on another remote are refused; `delete_batch` = one `rclone delete --no-traverse --files-from-raw -` (the files-from filter matches the listed paths exactly: no globs, a listed directory is not a file and stays), then one `stat_many` of the same keys (a key still there failed; when that lookup is incomplete, keys it did not return are checked one by one with `lsjson --stat`). An empty list never reaches `rclone delete`. Keys with line breaks cannot go in the list and use `deletefile`.
 - `smugmug.rs` (`SmugMugSource`): raw `reqwest` client for the SmugMug v2 API, to be retired for rclone (plan 002 P6). Authentication is a placeholder (no OAuth 1.0a signing), so real requests fail; errors are returned, never replaced by fake data. The listing is all or nothing; images carry their id and their `ArchivedMD5` as an `md5` digest when present.
 - `smugmug_mock.rs` (`MockSmugMugSource`): used when `smugmug.mock_mode = true`; lists 3 albums with 16 images, no network.
 
@@ -76,17 +81,48 @@ A rebuildable cache of file metadata and digests in one SQLite file (`rusqlite` 
 - Reads: `stats` and `dedupe` open the file with `Mode::ReadOnly` and never create it. `Bucket::duplicate_groups()` is `GROUP BY algo, digest, size HAVING count(*) > 1`, scoped to one bucket, where each file counts only under its preferred algorithm (`PREFERRED_ALGOS`: blake3, sha256, sha1, md5, then others), so a file with three digests is in one group, not three. `DB::cross_source_groups()` groups by `(size, md5)` across buckets and keeps groups spanning at least two sources. `find_by_hash`, `find_by_size`, `find_duplicates`, `get`, `all` and `count` serve tests and future callers.
 - `DB::open_in_memory()` gives tests and benches an index without a file.
 
+### Plans (`src/plan/mod.rs`)
+
+A plan is JSON written with `serde_json::to_vec_pretty` plus a newline:
+
+```
+{ "format": "wupdedup-plan", "version": 1, "strategy": "delete",
+  "groups": [ { "source", "kind" ("local" | "rclone"), "size", "algo", "digest",
+                "keep":    { "path", "size", "mtime_ns"?, "hashes": { algo: hex } },
+                "actions": [ { "id", "op" ("delete" | "move" | "archive" | "symlink"), "to"?, "file": { ...as keep } } ] } ],
+  "review": [ { "kind", "reason", "files": [ { "source", "file" } ], "evidence"? } ] }
+```
+
+- `build_plan(&DB, &DedupeStrategy)` reads the index only, never the disk, so the same index gives a byte-identical file: buckets of kind `local` and `rclone` in name order, `duplicate_groups()` in index order, files by path, the first one kept. Local rows without BLAKE3 or mtime are left out (apply could not verify them). Remote groups get delete actions; other strategies leave them without actions (a remote move can be written into the plan by hand). Move and archive targets are made absolute; targets that collide within the plan get `<stem>.<8 hex of the source path's BLAKE3>.<ext>`.
+- Paths (`Key`) are JSON strings when UTF-8, else `{"hex": "..."}`.
+- `action_id` = first 32 hex digits of BLAKE3 over the JSON of (source, kind, op, to, the file's evidence, the kept file's evidence): stable, independent of group/action order. `Plan::parse` checks format and version, recomputes every id (an edited action needs no id update), and refuses malformed actions (missing or extra `to`, symlink on a remote, an action on the kept file, the same action twice).
+- `plan_id(bytes)` = BLAKE3 of the plan file: an edited plan is a new plan.
+- `review` is for humans (P12/P13 will fill it); nothing in `apply` reads it.
+
+### Apply (`src/plan/apply.rs`)
+
+`Applier::new(execute, journal, local_mutator, Remotes).apply(&plan, plan_id, file)`:
+
+1. Actions the journal records as `done` for this plan id are skipped (`already_done`).
+2. Local groups, in order. Gate (also when only reporting, so the preview is honest): the kept file is checked once per group (regular file by `lstat`, size and mtime as planned, re-hash matches BLAKE3); each duplicate must still exist, gets the same full check, the kept file's metadata is re-checked, the two must be different files (`(dev, inode)` on Unix) and their planned digests must agree. Then delete / move / archive go through the local `Mutator` (`LocalFs`; `move_to` never overwrites); symlink (Unix) creates an absolute link next to the duplicate and renames it over it (atomic).
+3. Remote groups, per source. `Remotes` refuses every action of a bucket without a `[[rclone]]` table of that name, or whose table lacks `read_write = true`; otherwise it opens the `RcloneSource` once. One `stat_many` looks up every kept file and duplicate of the source with the groups' digest types; each must exist with the planned size and provider digest. Passing deletes run as one `delete_batch`; moves run one by one.
+4. Policy: a stale action (changed, missing, or its kept file failed) is refused, reported and journaled as `refused`; the run continues. An action that errors is `failed`; the run continues and the CLI exits non-zero. A journal write error stops the run.
+5. With `execute = false` nothing is changed and nothing is written to the journal; counts say what would happen.
+
+The result is a `DedupeResult` (deleted/moved/symlinked/archived/skipped/failed/already done, space freed, refusal and failure messages).
+
+### Journal (`src/journal/mod.rs`)
+
+A separate SQLite file (default `<db_file>.journal.db`, `application_id` 'wupj', `user_version` 1, WAL, `synchronous = FULL`). It is not a cache: deleting or rebuilding the index leaves it intact, and a future schema change must migrate it.
+
+- `plans (id, file, first_seen, last_run)`: every plan file applied.
+- `actions (plan_id, action_id, source, op, path, dest, status, detail, attempts, started_at, finished_at)`, primary key `(plan_id, action_id)`. `status` is `pending` (written in one transaction before the action runs), then `done` or `failed`; refusals are `refused`. A retry bumps `attempts`. `path` and `dest` of a done move are what an undo needs.
+
+Re-running `apply` on the same plan file skips `done` actions and retries the rest through the gate (a `pending` row left by a crash is re-checked like any other).
+
 ### Dedupe engine (`src/dedupe/mod.rs`)
 
-`DedupeEngine::new(strategy, dry_run).process_duplicates(&[FileInfo])` (or `with_mutator(..)`; default `LocalFs`) keeps `files[0]` (main.rs sorts each group by path) and handles the rest:
-
-1. Safety gate, also in dry runs: the kept file is checked once per group (regular file by `lstat`, size and mtime as scanned, re-hash matches). Each duplicate gets the same full check, the kept file's metadata is re-checked, the two must be different files (`(dev, inode)` on Unix), and their scanned hashes must agree. A failure refuses that duplicate; the reason is reported in `DedupeResult::refused`.
-2. Action:
-   - Delete: `Mutator::delete` the duplicate.
-   - Move: `Mutator::move_to` into the target directory; a name collision gets a timestamp suffix.
-   - Archive: like Move, but keeps the duplicate's directory structure under the target; an existing file there is never replaced (the action fails).
-   - Symlink (Unix): create an absolute symlink to the kept file next to the duplicate, then rename it over the duplicate (atomic).
-3. `DedupeResult` counts deleted/moved/symlinked/archived/skipped/failed and the space freed. main.rs exits non-zero when any action failed.
+`DedupeStrategy` (Delete, Move(dir), Symlink, Archive(dir)), the local gate functions apply uses (`verify_unchanged`, `check_pair`, `is_missing`), `replace_with_symlink`, and `DedupeResult`. `DedupeEngine::new(strategy, dry_run).process_duplicates(&[FileInfo])` (or `with_mutator(..)`; default `LocalFs`) turns one group (`files[0]` kept) into a one-group plan and applies it without a journal: the same gate and actions as `apply`.
 
 ### Supporting modules
 
@@ -107,25 +143,29 @@ main.rs: Config::load + CLI overrides
        -> ScanWriter batched puts -> finish (prune unseen) | on Err item: abort (keep rows, no prune)
 ```
 
-Dedupe:
+Plan / apply / dedupe:
 
 ```
-main.rs: DB::open(db_file, ReadOnly) -> for each source: bucket.duplicate_groups()
-  -> print report; then db.cross_source_groups() (size + MD5, report only)
-  -> with --strategy, buckets of kind 'local' only: rows -> FileInfo (skip rows that no longer exist)
-       -> sort by path -> DedupeEngine::process_duplicates (gate, then action unless dry run / no --yes)
-  -> summary; non-zero exit on failed actions
+plan:   DB::open(ReadOnly) -> build_plan(db, strategy) -> Plan::to_bytes -> --out FILE | stdout
+apply:  read PLAN -> plan_id = BLAKE3(bytes) -> Plan::parse (recompute ids)
+          -> Journal::open (--yes) | open_read_only -> Applier::apply:
+               skip done -> local groups: gate -> journal pending -> LocalFs / symlink -> journal done|failed
+                         -> remote groups per source: Remotes (read_write?) -> stat_many gate
+                              -> journal pending -> delete_batch / move_to -> journal done|failed
+          -> report; non-zero exit on failed actions
+dedupe: DB::open(ReadOnly) -> report groups + cross-source groups (size + MD5, report only)
+          -> with --strategy: build_plan -> apply (execute only with --yes and without --dry-run)
 ```
 
 ## Concurrency
 
-The CLI runs on a tokio runtime. `LocalSource::list` walks on a plain thread and hashes on the rayon pool, sending entries over a bounded tokio channel; the async scan loop consumes the stream and one connection writes. `RcloneSource::list` reads rclone's stdout on a tokio task (the child is killed when the stream is dropped). `Mutator` is synchronous. The SmugMug client is async (`reqwest`). The `DB` handle is shared behind a mutex; buckets from separate threads can write concurrently (serialized by the connection).
+The CLI runs on a tokio runtime. `LocalSource::list` walks on a plain thread and hashes on the rayon pool, sending entries over a bounded tokio channel; the async scan loop consumes the stream and one connection writes. `RcloneSource::list` reads rclone's stdout on a tokio task (the child is killed when the stream is dropped). `Mutator` is synchronous, and so is `apply` (rclone mutations and lookups run `std::process` children). The SmugMug client is async (`reqwest`). The `DB` handle is shared behind a mutex; buckets from separate threads can write concurrently (serialized by the connection).
 
 ## Roadmap
 
 Not implemented; see `docs/direction-decision-2026.md` and `docs/review-2026.md` §7 for detail.
 
-- SmugMug through rclone (PR #9963), rclone mutations for remotes marked read-write, and archive files as sources.
-- Plan/apply: write intended actions to a reviewable plan file and apply it later, with an action journal.
+- SmugMug through rclone (PR #9963), and archive files as sources.
+- An `undo` command over the journal's done moves; exporters of plans to other tools.
 - Scan pipeline: stream entries into hashing, skip unchanged `(size, mtime)` on rescan.
 - Near-duplicate detection for photos (perceptual hashing).
