@@ -19,7 +19,7 @@ nix flake check                                # build, clippy, doc, nextest, fm
 | Where | What |
 |---|---|
 | `src/**` (`#[cfg(test)]` modules; `src/db/tests.rs`) | Unit tests: config loading and layering, MIME detection, the index (schema, versioning, read-only open, pruning, queries), the dedupe safety gate and every strategy, SmugMug error paths against a local TCP port, the mock strategy, logging level parsing, profiler |
-| `tests/integration_test.rs` | Scans through `LocalStrategy` into a real index file: layouts, duplicates, nesting, special characters, large and zero-byte files, symlinks, permission errors, overlapping roots, rescans, persistence |
+| `tests/integration_test.rs` | Scans through `LocalSource` and `scan_source` into a real index file: layouts, duplicates, nesting, special characters, large and zero-byte files, symlinks, permission errors, overlapping roots, rescans, persistence |
 | `tests/cli_test.rs` | The `wupdedup` binary end to end (`assert_cmd`): scan, stats, dedupe report/dry-run/`--yes` per strategy, safety-gate refusals, exit codes, config file / env / flag precedence |
 | `tests/property_tests.rs` | `proptest` properties of the index (consistency against a model, concurrent buckets, put/delete interleaving; 32 cases each) and of MIME detection (64 cases), plus `scan_is_reproducible` |
 | `tests/smugmug_mock_test.rs` | The mock SmugMug source through the index |

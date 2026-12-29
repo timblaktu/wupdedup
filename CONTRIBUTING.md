@@ -27,9 +27,9 @@ Without Nix, a stable Rust toolchain supporting edition 2024 works; SQLite is bu
 
 Adding a source (storage backend):
 
-1. Implement `StorageStrategy` in a new file under `src/storage/`, writing rows through `bucket.begin_scan(root)` and `ScanWriter::put`, then `finish()`.
+1. Implement `Source` in a new file under `src/storage/`: `list()` streams `Entry` records and never touches the index (`scan_source` writes them); an `Err` item means the listing is incomplete. Give it a `kind()` of its own; expose a `Mutator` only if the source may be changed.
 2. Add its config struct to `src/config/mod.rs` and an `Option<...>` field to `Config`.
-3. Register it in `load_storage_strategy_contexts()` (`src/storage/mod.rs`) with its bucket name.
+3. Register it in `load_sources()` (`src/storage/mod.rs`) with its bucket name.
 4. Add unit tests next to it and, if it is reachable from the CLI, a test in `tests/cli_test.rs`.
 
 Adding a CLI command: add a variant to `Commands` in `src/main.rs`, a handler function, the match arm, and CLI tests.
