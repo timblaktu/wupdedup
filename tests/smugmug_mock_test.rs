@@ -26,6 +26,7 @@ async fn test_smugmug_mock_scan_integration() -> Result<()> {
             mock_mode: true, // Enable mock mode
         }),
         rclone: Vec::new(),
+        archive: Vec::new(),
     };
 
     // Load sources (should use the mock)

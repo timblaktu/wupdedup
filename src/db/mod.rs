@@ -29,7 +29,7 @@ pub use writer::{ScanSummary, ScanWriter};
 /// `PRAGMA application_id` of a wupdedup index: ASCII "wupd".
 pub const APPLICATION_ID: i32 = 0x7775_7064;
 /// `PRAGMA user_version`; bump on any change to `schema.sql`.
-pub const SCHEMA_VERSION: i32 = 2;
+pub const SCHEMA_VERSION: i32 = 3;
 
 const SCHEMA: &str = include_str!("schema.sql");
 
@@ -57,6 +57,9 @@ pub struct FileRow {
     pub object_id: Option<String>,
     /// Where the copy came from: `live`, `takeout:<date>`, `exporter:<tool>`.
     pub provenance: Option<String>,
+    /// Extra metadata as a JSON object (e.g. the Google Takeout sidecar of
+    /// an archive member: `{"sidecar": <member>, "takeout": {...}}`).
+    pub meta: Option<String>,
     /// `(algo, lowercase hex digest)` pairs, at most one per algo.
     pub hashes: Vec<(String, String)>,
 }
@@ -318,7 +321,7 @@ pub struct Bucket {
 }
 
 const FILE_COLUMNS: &str =
-    "f.id, f.path, f.size, f.mtime_ns, f.dev, f.inode, f.mime, f.object_id, f.provenance";
+    "f.id, f.path, f.size, f.mtime_ns, f.dev, f.inode, f.mime, f.object_id, f.provenance, f.meta";
 
 /// A `FileRow` (without hashes) and its id from a row selected with
 /// [`FILE_COLUMNS`] starting at column `at`.
@@ -334,6 +337,7 @@ fn file_row_at(r: &rusqlite::Row<'_>, at: usize) -> rusqlite::Result<(i64, FileR
             mime: r.get(at + 6)?,
             object_id: r.get(at + 7)?,
             provenance: r.get(at + 8)?,
+            meta: r.get(at + 9)?,
             hashes: Vec::new(),
         },
     ))
@@ -378,12 +382,13 @@ fn upsert_file(conn: &Connection, source_id: i64, seen_scan: i64, row: &FileRow)
     let file_id: i64 = conn
         .prepare_cached(
             "INSERT INTO files (source_id, path, size, mtime_ns, dev, inode, mime, \
-               object_id, provenance, seen_scan) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10) \
+               object_id, provenance, meta, seen_scan) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11) \
              ON CONFLICT (source_id, path) DO UPDATE SET \
                size = excluded.size, mtime_ns = excluded.mtime_ns, dev = excluded.dev, \
                inode = excluded.inode, mime = excluded.mime, object_id = excluded.object_id, \
-               provenance = excluded.provenance, seen_scan = excluded.seen_scan \
+               provenance = excluded.provenance, meta = excluded.meta, \
+               seen_scan = excluded.seen_scan \
              RETURNING id",
         )?
         .query_row(
@@ -397,6 +402,7 @@ fn upsert_file(conn: &Connection, source_id: i64, seen_scan: i64, row: &FileRow)
                 row.mime,
                 row.object_id,
                 row.provenance,
+                row.meta,
                 seen_scan
             ],
             |r| r.get(0),

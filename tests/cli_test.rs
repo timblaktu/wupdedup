@@ -1,3 +1,5 @@
+mod common;
+
 use anyhow::Result;
 use assert_cmd::Command;
 use predicates::prelude::*;
@@ -1415,5 +1417,62 @@ fn test_apply_rejects_a_file_that_is_not_a_plan() -> Result<()> {
     lib.apply(&bogus, true)?
         .failure()
         .stderr(predicate::str::contains("Not a wupdedup plan"));
+    Ok(())
+}
+
+// ---- archives (plan 002 P7) ----
+
+/// `[[archive]]` in config.toml: `scan` indexes the zip next to the local
+/// tree, `dedupe` reports the local file and its archive copy (with the
+/// archive's provenance) as one file in two sources, and `plan` has no
+/// action for it.
+#[test]
+fn test_archive_from_config_is_scanned_reported_and_never_planned() -> Result<()> {
+    let temp_dir = TempDir::new()?;
+    let tree = temp_dir.path().join("photos");
+    fs::create_dir_all(&tree)?;
+    fs::write(tree.join("img.jpg"), "same photo")?;
+    let zip = temp_dir.path().join("takeout-20240115T101010Z-001.zip");
+    common::write_zip(
+        &zip,
+        &[
+            ("Takeout/Google Photos/Trip/img.jpg", b"same photo"),
+            (
+                "Takeout/Google Photos/Trip/img.jpg.json",
+                br#"{"title":"img.jpg","photoTakenTime":{"timestamp":"1700000000"}}"#,
+            ),
+        ],
+    )?;
+    fs::write(
+        temp_dir.path().join("config.toml"),
+        format!(
+            "[[archive]]\nname = \"takeout\"\npath = \"{}\"\n",
+            zip.to_str().unwrap()
+        ),
+    )?;
+    let db = temp_dir.path().join("test.db");
+
+    cmd(
+        temp_dir.path(),
+        &db,
+        &["scan", "--local", tree.to_str().unwrap()],
+    )?
+    .success();
+    cmd(temp_dir.path(), &db, &["dedupe", "--show-only"])?
+        .success()
+        .stdout(predicate::str::contains("Same file in several sources"))
+        .stdout(predicate::str::contains(
+            "!/Takeout/Google Photos/Trip/img.jpg (takeout:2024-01-15)",
+        ))
+        .stdout(predicate::str::contains("img.jpg.json").not());
+
+    let out = temp_dir.path().join("plan.json");
+    cmd(
+        temp_dir.path(),
+        &db,
+        &["plan", "--out", out.to_str().unwrap()],
+    )?
+    .success()
+    .stdout(predicate::str::contains("0 groups, 0 actions"));
     Ok(())
 }

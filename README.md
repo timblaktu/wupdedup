@@ -2,11 +2,12 @@
 
 A command-line tool that indexes files and finds and removes exact duplicates. Written in Rust.
 
-Status: early. Local filesystem scanning and deduplication work, and every action is guarded by a safety check against the disk. Remotes reachable through rclone can be scanned, and duplicates on them deleted when you mark the remote read-write. SmugMug is not usable yet (see [Roadmap](#roadmap)).
+Status: early. Local filesystem scanning and deduplication work, and every action is guarded by a safety check against the disk. Remotes reachable through rclone can be scanned, and duplicates on them deleted when you mark the remote read-write. Google Takeout and exporter zips (local, or in a cloud through rclone) can be scanned read-only. SmugMug is not usable yet (see [Roadmap](#roadmap)).
 
 ## What it does
 
 - `scan` walks a directory tree, hashes every regular file with BLAKE3, MD5 and SHA-1 in one read (files in parallel) and records path, size, mtime, MIME type and the digests in a SQLite index file.
+- `scan` also reads zip archives (`[[archive]]`, below) without extracting them, and attaches Google Takeout's JSON sidecar metadata to the photos it describes.
 - `dedupe` reports groups of files with the same size and hash within one source, and can delete, move, archive or symlink the extra copies. It also reports files found in several sources with the same size and MD5 (report only).
 - `plan` writes the actions for every duplicate to a reviewable JSON file; `apply` re-checks and executes them, recording each in a journal.
 - `stats` prints how many files each source has in the index.
@@ -129,11 +130,27 @@ read_write = false           # optional; true lets apply delete and move files o
 
 Listing uses the provider's stored hashes (`rclone lsjson --hash`) and never downloads; files on backends without hashes are counted as needing a download. Remotes are read-only unless `read_write = true`: `apply` refuses actions on any other remote. Plans delete remote duplicates only (other strategies apply to local files; a remote move can be written into the plan by hand). Before acting, `apply` looks the files up again on the remote and refuses any whose size or provider digest changed; the deletes then run in one rclone process. rclone >= 1.72 must be on PATH (the Nix package and dev shell provide it), or set `WUPDEDUP_RCLONE` to the binary.
 
+Zip archives (Google Takeout parts, exporter zips) are scanned read-only, one `[[archive]]` table per zip:
+
+```toml
+[[archive]]
+name = "takeout"             # bucket name; the parts of one Takeout may share it
+path = "/data/takeout-20240115T101010Z-001.zip"   # a local zip, or instead:
+# remote = "gdrive:Takeout/takeout-20240115T101010Z-001.zip"  # a zip in a cloud, through rclone
+provenance = "takeout"       # optional: takeout (default), takeout:<date>, exporter:<tool>
+# hash_types, config_file: as for [[rclone]], remote zips only
+```
+
+Local zips are read in place: each member is hashed (BLAKE3, MD5, SHA-1, plus the CRC-32 stored in the zip) by streaming it out of the zip, and keyed `<zip path>!/<member path>`. A `takeout` provenance gets its date from the zip's name (`takeout-20240115T...` gives `takeout:2024-01-15`), else from the zip's modification time. Takeout's JSON sidecars (`IMG_1.jpg.json`, `IMG_1.jpg.supplemental-metadata.json`, also truncated or with `(1)` counters) are not indexed; their content (capture time, place, description) is stored with the photo they describe. A zip in a cloud is listed through rclone's archive backend (`:archive:<remote path>`); it offers CRC-32 only, so its members are not matched against other sources by MD5 yet, and sidecars there are skipped by name without reading their metadata.
+
+Nothing inside an archive is ever deleted, moved or used as the kept copy: plans contain no actions on archive files, and `apply` refuses any that are written in by hand. A local file that also exists in an archive is reported as the same file in two sources (with the archive's provenance) and is not acted on because of it; duplicates inside one archive are reported only.
+
 `wupdedup scan` without `--local`, or `wupdedup` with no command, scans every configured source. A `[smugmug]` section is accepted (see `config.smugmug.example.toml`), but only `mock_mode = true` works today: the real client has no OAuth signing yet and fails with an error.
 
 ## Limitations
 
-- Exact duplicates only (same size and hash: BLAKE3 for local files, the provider's digest for remotes). Actions apply within one source; matches across sources are reported, never acted on.
+- Exact duplicates only (same size and hash: BLAKE3 for local files and local zip members, the provider's digest for remotes). Actions apply within one local or rclone source; matches across sources, and anything inside an archive, are reported, never acted on.
+- Archives: zip only (no tar); zip members compressed with bzip2, zstd, xz, LZMA or PPMd, or encrypted, are skipped with an error (keeps the build pure Rust).
 - The scan collects the directory listing in memory before hashing, and re-hashes every file on each rescan.
 - A group whose kept file changed or vanished is refused as a whole: rescan and plan again.
 - The journal records enough to undo moves, but there is no `undo` command yet.
@@ -142,7 +159,8 @@ Listing uses the provider's stored hashes (`rclone lsjson --hash`) and never dow
 
 Planned, not implemented:
 
-- SmugMug through rclone, and archives (zip/tar) as sources.
+- SmugMug through rclone.
+- Tar archives; Takeout sidecar metadata and MD5 for zips in a cloud.
 - An `undo` command over the journal.
 - Near-duplicate detection for photos (perceptual hashing). The unused `image`/`image_hasher` dependencies were removed until this is designed.
 

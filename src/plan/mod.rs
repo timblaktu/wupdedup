@@ -20,6 +20,7 @@ use tracing::{debug, warn};
 
 use crate::db::{DB, FileRow, path_bytes};
 use crate::dedupe::DedupeStrategy;
+use crate::storage::archive::is_member_key;
 use crate::storage::hash::to_hex;
 use crate::storage::local::HASH_ALGO;
 
@@ -33,6 +34,9 @@ pub const VERSION: u32 = 1;
 /// Source kinds a plan can act on.
 pub const KIND_LOCAL: &str = "local";
 pub const KIND_RCLONE: &str = "rclone";
+/// Zip archives (local or through rclone): never acted on. A plan has no
+/// group of this kind; `parse` refuses one.
+pub const KIND_ARCHIVE: &str = crate::storage::archive::KIND;
 
 /// A file path or remote key. Serialized as a string when it is UTF-8,
 /// else as `{"hex": "..."}` of the raw bytes, so no path is lost.
@@ -302,6 +306,18 @@ impl Plan {
                     group.kind
                 );
             }
+            if let Some(member) = std::iter::once(&group.keep.path)
+                .chain(group.actions.iter().map(|a| &a.file.path))
+                .chain(group.actions.iter().filter_map(|a| a.to.as_ref()))
+                .find(|k| is_member_key(k.as_bytes()))
+            {
+                bail!(
+                    "Group of source '{}' names {}, a file inside an archive: archives are \
+                     read-only and their files are never acted on or kept by a plan",
+                    group.source,
+                    member.display()
+                );
+            }
             let keep = group.keep.path.clone();
             let mut ids = Vec::with_capacity(group.actions.len());
             for action in &group.actions {
@@ -462,7 +478,10 @@ pub fn finish_groups(groups: &mut [Group]) {
 /// Reads the index only (never the disk), so the same index gives the same
 /// plan. Sources of kind `local` and `rclone` are planned, in bucket name
 /// order, groups in the index's order (algorithm, digest, size), files by
-/// path; the first file of a group is kept. Local rows without a BLAKE3
+/// path; the first file of a group is kept. Archive sources (kind
+/// `archive`) are never planned: their files are neither acted on nor kept,
+/// and a duplicate of a local file inside an archive is reported by
+/// `DB::cross_source_groups` only. Local rows without a BLAKE3
 /// digest or mtime cannot be verified by `apply` and are left out. Move and
 /// archive targets are made absolute here.
 pub fn build_plan(db: &DB, strategy: &DedupeStrategy) -> Result<Plan> {
@@ -476,7 +495,11 @@ pub fn build_plan(db: &DB, strategy: &DedupeStrategy) -> Result<Plan> {
         let bucket = db.bucket(&name)?;
         let kind = bucket.kind()?.unwrap_or_default();
         if kind != KIND_LOCAL && kind != KIND_RCLONE {
-            debug!("Not planning source '{name}' (kind {kind:?}): report only");
+            if kind == KIND_ARCHIVE {
+                debug!("Not planning source '{name}': archives are read-only");
+            } else {
+                debug!("Not planning source '{name}' (kind {kind:?}): report only");
+            }
             continue;
         }
         let mut remote_skipped = 0usize;
@@ -485,6 +508,10 @@ pub fn build_plan(db: &DB, strategy: &DedupeStrategy) -> Result<Plan> {
                 .files
                 .iter()
                 .filter(|row| {
+                    if is_member_key(&row.path) {
+                        warn!("Not planning '{}': it is inside an archive", row.key());
+                        return false;
+                    }
                     let usable = kind != KIND_LOCAL
                         || (row.hash(HASH_ALGO).is_some() && row.mtime_ns.is_some());
                     if !usable {
@@ -611,6 +638,27 @@ mod tests {
         remote_link.groups[0].kind = KIND_RCLONE.into();
         remote_link.groups[0].actions[0].op = Op::Symlink;
         assert!(Plan::parse(&remote_link.to_bytes().unwrap()).is_err());
+
+        let mut archive = plan.clone();
+        archive.groups[0].kind = KIND_ARCHIVE.into();
+        let err = Plan::parse(&archive.to_bytes().unwrap()).unwrap_err();
+        assert!(err.to_string().contains("only local and rclone"), "{err}");
+
+        // A file inside an archive, under a kind that is otherwise acted on:
+        // as the duplicate, as the kept file, as a move target.
+        for key in [":archive:pics:t.zip/a.jpg", "/d/t.zip!/a.jpg"] {
+            let mut member = plan.clone();
+            member.groups[0].actions[0].file.path = Key(key.into());
+            let err = Plan::parse(&member.to_bytes().unwrap()).unwrap_err();
+            assert!(err.to_string().contains("inside an archive"), "{err}");
+            let mut kept = plan.clone();
+            kept.groups[0].keep.path = Key(key.into());
+            assert!(Plan::parse(&kept.to_bytes().unwrap()).is_err());
+            let mut target = plan.clone();
+            target.groups[0].actions[0].op = Op::Move;
+            target.groups[0].actions[0].to = Some(Key(key.into()));
+            assert!(Plan::parse(&target.to_bytes().unwrap()).is_err());
+        }
 
         let mut version = plan;
         version.version = 99;

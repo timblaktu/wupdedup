@@ -280,14 +280,20 @@ async fn run_dedupe(
     }
 
     // Copies of one file in different sources, matched by size + MD5 (the
-    // digest cloud providers list). Report only: never acted on.
+    // digest cloud providers list). Report only: never acted on, also when
+    // one copy is inside an archive.
     let cross = db.cross_source_groups()?;
     if !cross.is_empty() {
         println!("\n=== Same file in several sources (size + MD5, report only) ===");
         for group in &cross {
             println!("\nMD5: {} ({} bytes)", group.md5, group.size);
             for file in &group.files {
-                println!("  [{}] {}", file.source, file.row.key());
+                // Archive copies and exports say where they came from.
+                let origin = match file.row.provenance.as_deref() {
+                    None | Some("live") => String::new(),
+                    Some(p) => format!(" ({p})"),
+                };
+                println!("  [{}] {}{origin}", file.source, file.row.key());
             }
         }
     }

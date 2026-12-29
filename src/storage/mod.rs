@@ -14,9 +14,10 @@ use std::pin::Pin;
 use tokio::io::AsyncRead;
 use tracing::{debug, info};
 
-use crate::config::Config;
+use crate::config::{ArchiveConfig, Config};
 use crate::db::FileRow;
 
+pub mod archive;
 pub mod hash;
 pub mod local;
 pub mod rclone;
@@ -82,6 +83,9 @@ pub struct Entry {
     pub provenance: Provenance,
     /// `(device, inode)` of a local file; None for remote objects.
     pub dev_inode: Option<(u64, u64)>,
+    /// Extra metadata as a JSON object (an archive member's Takeout
+    /// sidecar, see [`archive`]).
+    pub meta: Option<String>,
 }
 
 impl Entry {
@@ -96,6 +100,7 @@ impl Entry {
             mime: None,
             provenance: Provenance::Live,
             dev_inode: None,
+            meta: None,
         }
     }
 
@@ -123,6 +128,7 @@ impl Entry {
             mime: self.mime.clone(),
             object_id: self.id.clone(),
             provenance: Some(self.provenance.to_string()),
+            meta: self.meta.clone(),
             hashes: self
                 .hashes
                 .iter()
@@ -254,6 +260,13 @@ pub fn load_sources(config: &Config) -> Result<Vec<Box<dyn Source>>> {
         sources.push(Box::new(source));
     }
 
+    for archive_config in &config.archive {
+        sources.push(
+            load_archive(archive_config)
+                .with_context(|| format!("Cannot use archive '{}'", archive_config.name))?,
+        );
+    }
+
     if sources.is_empty() {
         anyhow::bail!("No sources specified in config");
     }
@@ -264,6 +277,34 @@ pub fn load_sources(config: &Config) -> Result<Vec<Box<dyn Source>>> {
     }
 
     Ok(sources)
+}
+
+/// The source of one `[[archive]]` entry: a local zip ([`archive::ArchiveSource`])
+/// or a zip in a cloud (an [`rclone::RcloneSource`] on `:archive:`).
+fn load_archive(config: &ArchiveConfig) -> Result<Box<dyn Source>> {
+    match (&config.path, &config.remote) {
+        (Some(path), None) => {
+            let source = archive::ArchiveSource::new(config.name.clone(), path)?
+                .with_label(config.provenance.as_deref())?;
+            debug!(
+                "Loaded ArchiveSource '{}' at {} ({})",
+                config.name,
+                source.zip().display(),
+                source.provenance()
+            );
+            Ok(Box::new(source))
+        }
+        (None, Some(_)) => {
+            let source = rclone::RcloneSource::from_archive_config(config)?;
+            debug!(
+                "Loaded archive '{}' at {} through rclone",
+                config.name,
+                source.root()
+            );
+            Ok(Box::new(source))
+        }
+        _ => anyhow::bail!("set exactly one of `path` (a local zip) and `remote` (an rclone path)"),
+    }
 }
 
 #[cfg(test)]
@@ -289,6 +330,7 @@ mod tests {
                 mock_mode: false,
             }),
             rclone: Vec::new(),
+            archive: Vec::new(),
         }
     }
 
