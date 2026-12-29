@@ -46,7 +46,14 @@
 
         # Common build arguments shared across all derivations
         commonArgs = {
-          src = craneLib.cleanCargoSource ./.;
+          # cleanCargoSource keeps only Rust/Cargo files; the index schema
+          # (src/db/schema.sql, include_str!) must reach the sandbox too.
+          src = pkgs.lib.cleanSourceWith {
+            src = ./.;
+            filter = path: type:
+              (pkgs.lib.hasSuffix ".sql" path) || (craneLib.filterCargoSources path type);
+            name = "source";
+          };
           strictDeps = true;
 
           # Runtime dependencies and system libraries. No OpenSSL: reqwest
@@ -85,8 +92,9 @@
           # Set the nix shell name for proper prompt detection
           name = "wupdedup";
 
-          # Pinned rclone first on PATH (WUPDEDUP_RCLONE overrides it).
-          nativeBuildInputs = [ pkgs.makeWrapper ];
+          # Pinned rclone first on PATH (WUPDEDUP_RCLONE overrides it). The
+          # package's checkPhase runs cargo test, so rclone is needed there too.
+          nativeBuildInputs = [ pkgs.makeWrapper rclone ];
           postInstall = ''
             wrapProgram $out/bin/wupdedup --prefix PATH : ${rclone}/bin
           '';
