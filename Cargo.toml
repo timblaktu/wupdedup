@@ -63,6 +63,12 @@ opt-level = 3
 [profile.dev]
 opt-level = 0
 
+# Optimize dependencies (SQLite, blake3, serde, ...) in dev/test builds:
+# the test suite spends most of its time inside them. Our own crate stays
+# at opt-level 0 for fast rebuilds and debuggability.
+[profile.dev.package."*"]
+opt-level = 2
+
 [[bench]]
 name = "hash_benchmark"
 harness = false
