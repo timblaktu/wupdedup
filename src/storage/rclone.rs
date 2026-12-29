@@ -10,17 +10,25 @@
 //!
 //! Index key scheme: an entry's path is the full rclone path of the object,
 //! `<root>/<Path>` (`photos:2024/a.jpg`, `:local:/data/a.jpg`), so `open`
-//! (and P5's mutations) pass the key to rclone unchanged, and the root is
-//! the pruning prefix of a scan.
+//! and the mutations pass the key to rclone unchanged, and the root is the
+//! pruning prefix of a scan.
+//!
+//! Mutations (only through [`Source::mutator`] when the remote is marked
+//! `read_write`): `rclone deletefile`, `rclone moveto` (never over an
+//! existing target), and a batch delete that removes many files in one
+//! rclone process (`rclone delete --no-traverse --files-from-raw -`, which
+//! looks up exactly the listed paths and deletes nothing else), then checks
+//! which ones are gone. One rclone process costs about 0.27 s
+//! (`docs/rclone-analysis-2026.md`), so per-file processes do not scale.
 
 use anyhow::{Context, Result, anyhow, bail};
 use async_trait::async_trait;
 use futures_util::StreamExt;
 use serde::Deserialize;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::ffi::OsString;
 use std::future::Future;
-use std::io;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::process::{ExitStatus, Stdio};
@@ -30,7 +38,7 @@ use tokio::process::{ChildStdout, Command};
 use tracing::{debug, info, warn};
 
 use crate::config::RcloneConfig;
-use crate::storage::{Caps, Entry, EntryStream, HashKind, Reader, Source};
+use crate::storage::{Caps, Entry, EntryStream, HashKind, Mutator, Reader, Source};
 
 /// Oldest rclone release this module is tested against.
 pub const MIN_VERSION: (u32, u32) = (1, 72);
@@ -117,21 +125,58 @@ impl Rclone {
         cmd
     }
 
+    /// The error for a failed spawn: a clear message when rclone is missing.
+    fn spawn_error(&self, e: io::Error) -> anyhow::Error {
+        if e.kind() == io::ErrorKind::NotFound {
+            anyhow!(
+                "rclone not found ({}): install rclone >= {}.{}, use the Nix package \
+                 (it puts rclone on PATH), or set {RCLONE_BIN_ENV}",
+                self.bin.display(),
+                MIN_VERSION.0,
+                MIN_VERSION.1
+            )
+        } else {
+            anyhow::Error::new(e).context(format!("Failed to run {}", self.bin.display()))
+        }
+    }
+
+    /// Run a short command to completion; any exit status is returned.
+    fn output(&self, args: &[&str]) -> Result<std::process::Output> {
+        self.std_command()
+            .args(args)
+            .output()
+            .map_err(|e| self.spawn_error(e))
+    }
+
+    /// Run a command with `input` on its stdin (written from a thread, so a
+    /// large input cannot deadlock against a full stdout pipe).
+    fn output_with_stdin(&self, args: &[&str], input: Vec<u8>) -> Result<std::process::Output> {
+        let mut child = self
+            .std_command()
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| self.spawn_error(e))?;
+        let mut stdin = child.stdin.take().expect("stdin is piped");
+        let writer = std::thread::spawn(move || stdin.write_all(&input));
+        let output = child
+            .wait_with_output()
+            .with_context(|| format!("Failed to wait for rclone {}", args.join(" ")))?;
+        match writer.join() {
+            Ok(Ok(())) => {}
+            // rclone exited without reading everything; its status says why.
+            Ok(Err(e)) if e.kind() == io::ErrorKind::BrokenPipe => {}
+            Ok(Err(e)) => return Err(e).context("Failed to write rclone's stdin"),
+            Err(_) => bail!("rclone stdin writer panicked"),
+        }
+        Ok(output)
+    }
+
     /// Run a short command to completion and return its stdout.
     fn run(&self, args: &[&str]) -> Result<String> {
-        let output = self.std_command().args(args).output().map_err(|e| {
-            if e.kind() == io::ErrorKind::NotFound {
-                anyhow!(
-                    "rclone not found ({}): install rclone >= {}.{}, use the Nix package \
-                     (it puts rclone on PATH), or set {RCLONE_BIN_ENV}",
-                    self.bin.display(),
-                    MIN_VERSION.0,
-                    MIN_VERSION.1
-                )
-            } else {
-                anyhow::Error::new(e).context(format!("Failed to run {}", self.bin.display()))
-            }
-        })?;
+        let output = self.output(args)?;
         if !output.status.success() {
             bail!(
                 "rclone {} failed ({}): {}",
@@ -291,14 +336,52 @@ fn to_entry(source: &str, root: &str, item: LsjsonItem) -> Result<Entry, Skip> {
     Ok(entry)
 }
 
-/// A remote (or a path inside one) listed through rclone. Read-only until
-/// P5 adds a [`crate::storage::Mutator`] for remotes the user marks
-/// read-write.
+/// A remote (or a path inside one) listed through rclone. Its
+/// [`Mutator`] is offered only when the remote is marked read-write.
 pub struct RcloneSource {
     name: String,
     root: String,
     hashes: Vec<HashKind>,
     rclone: Rclone,
+    read_write: bool,
+}
+
+/// What [`RcloneSource::stat_many`] found.
+#[derive(Debug, Default)]
+pub struct Stat {
+    /// Entries found, by key.
+    pub found: HashMap<Vec<u8>, Entry>,
+    /// rclone exited 0: every path not in `found` does not exist. When
+    /// false, some paths could not be read and their absence proves nothing.
+    pub complete: bool,
+    /// The tail of rclone's stderr, for messages.
+    pub stderr: String,
+}
+
+/// Keys rclone cannot take in a `--files-from-raw` list (one path per line).
+fn fits_in_list(rel: &str) -> bool {
+    !rel.contains(['\n', '\r'])
+}
+
+/// The remote part of an rclone path, up to and including its colon
+/// (`photos:` of `photos:2024/a.jpg`, `:local:` of `:local:/data`); empty
+/// for a plain local path.
+fn remote_prefix(key: &str) -> &str {
+    let start = usize::from(key.starts_with(':'));
+    match key[start..].find(':') {
+        Some(i) => &key[..start + i + 1],
+        None => "",
+    }
+}
+
+/// The last lines of an rclone stderr, trimmed.
+fn stderr_tail(stderr: &[u8]) -> String {
+    let text = String::from_utf8_lossy(stderr);
+    let lines: Vec<&str> = text.lines().collect();
+    lines[lines.len().saturating_sub(STDERR_TAIL)..]
+        .join("\n")
+        .trim()
+        .to_string()
 }
 
 impl RcloneSource {
@@ -329,6 +412,7 @@ impl RcloneSource {
             root,
             hashes,
             rclone,
+            read_write: false,
         })
     }
 
@@ -340,7 +424,100 @@ impl RcloneSource {
             .iter()
             .map(|h| HashKind::parse(h))
             .collect();
-        Self::new(config.name.clone(), &config.remote, hashes, rclone)
+        Ok(
+            Self::new(config.name.clone(), &config.remote, hashes, rclone)?
+                .with_read_write(config.read_write),
+        )
+    }
+
+    /// Builder: allow (or forbid) mutations through [`Source::mutator`].
+    pub fn with_read_write(mut self, read_write: bool) -> Self {
+        self.read_write = read_write;
+        self
+    }
+
+    /// Whether the remote is marked read-write.
+    pub fn read_write(&self) -> bool {
+        self.read_write
+    }
+
+    /// The path of `key` relative to the root (the inverse of the key
+    /// scheme); fails for keys outside the root.
+    pub fn relative<'k>(&self, key: &'k [u8]) -> Result<&'k str> {
+        let key = std::str::from_utf8(key).context("rclone keys are UTF-8")?;
+        let rest = key
+            .strip_prefix(self.root.as_str())
+            .with_context(|| format!("{key} is not under this source's root {}", self.root))?;
+        let rel = if self.root.ends_with(':') || self.root.ends_with('/') {
+            rest
+        } else {
+            rest.strip_prefix('/')
+                .with_context(|| format!("{key} is not under this source's root {}", self.root))?
+        };
+        if rel.is_empty() {
+            bail!("{key} is the root of the source, not a file in it");
+        }
+        Ok(rel)
+    }
+
+    /// Look up exactly the files `keys` (no directory listing: rclone's
+    /// `--no-traverse --files-from-raw` asks the backend for each path),
+    /// with the provider's `hashes`. One rclone process for all of them.
+    pub fn stat_many(&self, keys: &[&[u8]], hashes: &[HashKind]) -> Result<Stat> {
+        let mut input = Vec::new();
+        for key in keys {
+            let rel = self.relative(key)?;
+            if !fits_in_list(rel) {
+                bail!("{rel:?} contains a line break; rclone cannot look it up in a list");
+            }
+            input.extend_from_slice(rel.as_bytes());
+            input.push(b'\n');
+        }
+        if keys.is_empty() {
+            return Ok(Stat {
+                complete: true,
+                ..Stat::default()
+            });
+        }
+        let mut args = vec!["lsjson", "-R", "--files-only", "--no-traverse"];
+        if !hashes.is_empty() {
+            args.push("--hash");
+            for h in hashes {
+                args.push("--hash-type");
+                args.push(h.as_str());
+            }
+        }
+        args.extend(["--files-from-raw", "-", self.root.as_str()]);
+        debug!("rclone {} ({} paths)", args.join(" "), keys.len());
+        let output = self.rclone.output_with_stdin(&args, input)?;
+        let mut found = HashMap::new();
+        for line in String::from_utf8_lossy(&output.stdout).lines() {
+            if let Line::Item(item) = parse_line(line)?
+                && let Ok(entry) = to_entry(&self.name, &self.root, item)
+            {
+                found.insert(entry.path.clone(), entry);
+            }
+        }
+        Ok(Stat {
+            found,
+            complete: output.status.success(),
+            stderr: stderr_tail(&output.stderr),
+        })
+    }
+
+    /// Whether anything (file or directory) exists at `key`
+    /// (`rclone lsjson --stat`; exit 3 or 4 means not found).
+    fn exists(&self, key: &str) -> Result<bool> {
+        let output = self.rclone.output(&["lsjson", "--stat", key])?;
+        match output.status.code() {
+            Some(0) => Ok(true),
+            Some(3) | Some(4) => Ok(false),
+            _ => bail!(
+                "rclone lsjson --stat {key} failed ({}): {}",
+                output.status,
+                stderr_tail(&output.stderr)
+            ),
+        }
     }
 
     /// The normalized rclone root.
@@ -468,7 +645,7 @@ impl Source for RcloneSource {
         Caps {
             hashes: self.hashes.clone(),
             can_open: true,
-            can_mutate: false,
+            can_mutate: self.read_write,
             local_paths: false,
         }
     }
@@ -521,6 +698,143 @@ impl Source for RcloneSource {
             stdout,
             done: Some(done),
         }))
+    }
+
+    fn mutator(&self) -> Option<&dyn Mutator> {
+        self.read_write.then_some(self as &dyn Mutator)
+    }
+}
+
+/// Mutations of objects under the source's root. Reached through
+/// [`Source::mutator`], which offers them only for read-write remotes;
+/// callers verify each file first (`plan::apply`'s remote gate).
+impl Mutator for RcloneSource {
+    fn delete(&self, path: &[u8]) -> Result<()> {
+        self.relative(path)?;
+        let key = std::str::from_utf8(path)?;
+        self.rclone.run(&["deletefile", key])?;
+        info!("Deleted {key}");
+        Ok(())
+    }
+
+    /// `rclone moveto`, never over an existing target: the target is
+    /// checked first, the move runs with `--ignore-existing` (so a target
+    /// that appears meanwhile is not replaced), and the source must be gone
+    /// afterwards. The target must be on the same remote.
+    fn move_to(&self, from: &[u8], to: &[u8]) -> Result<()> {
+        self.relative(from)?;
+        let from = std::str::from_utf8(from)?;
+        let to = std::str::from_utf8(to).context("rclone keys are UTF-8")?;
+        if remote_prefix(to) != remote_prefix(&self.root) {
+            bail!(
+                "Refusing to move {from} to {to}: the target is not on remote {}",
+                remote_prefix(&self.root)
+            );
+        }
+        if self.exists(to)? {
+            bail!("Refusing to move {from} to {to}: the target exists");
+        }
+        self.rclone
+            .run(&["moveto", "--ignore-existing", from, to])?;
+        if self.exists(from)? {
+            bail!("{from} was not moved to {to} (the target appeared meanwhile?)");
+        }
+        info!("Moved {from} -> {to}");
+        Ok(())
+    }
+
+    /// One `rclone delete --no-traverse --files-from-raw -` for all paths,
+    /// then one lookup of the same paths: a path still there failed (when
+    /// that lookup is incomplete, the paths it did not return are checked
+    /// one by one). With
+    /// `--files-from-raw` rclone's filter matches the listed paths exactly
+    /// (no globs; a listed directory is not a file and is left alone) and
+    /// `--no-traverse` looks each one up instead of listing directories.
+    /// Paths with line breaks go through `deletefile` one by one.
+    fn delete_batch(&self, paths: &[&[u8]]) -> Vec<Result<()>> {
+        let mut results: Vec<Option<Result<()>>> = paths.iter().map(|_| None).collect();
+        let mut batch: Vec<usize> = Vec::new();
+        let mut input = Vec::new();
+        for (i, path) in paths.iter().enumerate() {
+            match self.relative(path) {
+                Err(e) => results[i] = Some(Err(e)),
+                Ok(rel) if !fits_in_list(rel) => results[i] = Some(self.delete(path)),
+                Ok(rel) => {
+                    batch.push(i);
+                    input.extend_from_slice(rel.as_bytes());
+                    input.push(b'\n');
+                }
+            }
+        }
+        // Never run `rclone delete` without a list: with no filter it would
+        // delete everything under the root.
+        if !batch.is_empty() {
+            let outcome = self.rclone.output_with_stdin(
+                &[
+                    "delete",
+                    "--no-traverse",
+                    "--files-from-raw",
+                    "-",
+                    self.root.as_str(),
+                ],
+                input,
+            );
+            let keys: Vec<&[u8]> = batch.iter().map(|&i| paths[i]).collect();
+            match outcome {
+                Err(e) => {
+                    let msg = format!("{e:#}");
+                    for &i in &batch {
+                        results[i] = Some(Err(anyhow!("rclone delete failed: {msg}")));
+                    }
+                }
+                Ok(output) => {
+                    info!(
+                        "rclone delete: {} files under {} in one process ({})",
+                        batch.len(),
+                        self.root,
+                        output.status
+                    );
+                    let detail = format!("{}: {}", output.status, stderr_tail(&output.stderr));
+                    match self.stat_many(&keys, &[]) {
+                        Err(e) => {
+                            let msg = format!("{e:#}");
+                            for &i in &batch {
+                                results[i] =
+                                    Some(Err(anyhow!("could not check the delete: {msg}")));
+                            }
+                        }
+                        Ok(stat) => {
+                            for &i in &batch {
+                                let key = String::from_utf8_lossy(paths[i]);
+                                // An incomplete lookup proves nothing about
+                                // the paths it did not return: ask for each.
+                                let gone = if stat.found.contains_key(paths[i]) {
+                                    Ok(false)
+                                } else if stat.complete {
+                                    Ok(true)
+                                } else {
+                                    self.exists(&key).map(|e| !e)
+                                };
+                                results[i] = Some(match gone {
+                                    Ok(true) => Ok(()),
+                                    Ok(false) => Err(anyhow!(
+                                        "{key} is still there after rclone delete ({detail})"
+                                    )),
+                                    Err(e) => Err(anyhow!(
+                                        "could not confirm {key} is gone after rclone delete \
+                                         ({detail}): {e:#}"
+                                    )),
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        results
+            .into_iter()
+            .map(|r| r.expect("every path has a result"))
+            .collect()
     }
 }
 
@@ -643,6 +957,40 @@ mod tests {
     }
 
     #[test]
+    fn test_remote_prefix_and_relative_keys() {
+        assert_eq!(remote_prefix("photos:2024/a.jpg"), "photos:");
+        assert_eq!(remote_prefix(":local:/data/a"), ":local:");
+        assert_eq!(remote_prefix("/plain/path"), "");
+        let src = |root: &str| RcloneSource {
+            name: "cloud".into(),
+            root: root.into(),
+            hashes: vec![],
+            rclone: Rclone {
+                bin: "rclone".into(),
+                config_file: None,
+            },
+            read_write: false,
+        };
+        assert_eq!(
+            src("photos:").relative(b"photos:a/b.jpg").unwrap(),
+            "a/b.jpg"
+        );
+        assert_eq!(
+            src("photos:2024").relative(b"photos:2024/b.jpg").unwrap(),
+            "b.jpg"
+        );
+        assert!(src("photos:2024").relative(b"photos:2024b/x").is_err());
+        assert!(src("photos:2024").relative(b"other:2024/x").is_err());
+        assert!(src("photos:").relative(b"photos:").is_err());
+        // Read-only by default: no mutator.
+        assert!(src("photos:").mutator().is_none());
+        assert!(!src("photos:").caps().can_mutate);
+        let rw = src("photos:").with_read_write(true);
+        assert!(rw.mutator().is_some() && rw.caps().can_mutate);
+        assert!(!fits_in_list("a\nb") && fits_in_list("a b*"));
+    }
+
+    #[test]
     fn test_version_parsing() {
         assert_eq!(
             parse_version("rclone v1.75.0\n- os/version: nixos\n"),
@@ -682,6 +1030,7 @@ mod tests {
                 bin: "rclone".into(),
                 config_file: None,
             },
+            read_write: false,
         };
         assert_eq!(
             src.lsjson_args(),

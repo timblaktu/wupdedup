@@ -197,6 +197,13 @@ pub trait Mutator: Send + Sync {
     /// Move the file at `from` to `to`, creating `to`'s parent directories.
     /// Fails if `to` exists.
     fn move_to(&self, from: &[u8], to: &[u8]) -> Result<()>;
+
+    /// Remove every file in `paths`; one result per path, in order. The
+    /// default calls [`Mutator::delete`] per path; remote mutators override
+    /// it to do the whole batch in one process.
+    fn delete_batch(&self, paths: &[&[u8]]) -> Vec<Result<()>> {
+        paths.iter().map(|p| self.delete(p)).collect()
+    }
 }
 
 /// The sources named in `config`, one per bucket.
@@ -270,6 +277,7 @@ mod tests {
         Config {
             log_level: "info".to_string(),
             db_file: "test.db".to_string(),
+            journal_file: None,
             profile: Default::default(),
             local: local.map(|root_path| LocalConfig { root_path }),
             smugmug: smugmug.then(|| SmugMugConfig {

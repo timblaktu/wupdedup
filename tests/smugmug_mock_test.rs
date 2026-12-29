@@ -14,6 +14,7 @@ async fn test_smugmug_mock_scan_integration() -> Result<()> {
     let config = Config {
         log_level: "info".to_string(),
         db_file: db_path.to_str().unwrap().to_string(),
+        journal_file: None,
         profile: Default::default(),
         local: None,
         smugmug: Some(SmugMugConfig {
