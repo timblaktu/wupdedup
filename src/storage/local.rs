@@ -12,6 +12,7 @@ use walkdir::WalkDir;
 
 use crate::content;
 use crate::db::{FileRow, path_bytes};
+use crate::media;
 use crate::storage::hash::{LOCAL_HASHES, hash_all_file};
 use crate::storage::{Caps, Entry, EntryStream, Mutator, Provenance, Reader, Source};
 
@@ -20,7 +21,8 @@ const CHANNEL_DEPTH: usize = 1024;
 
 /// A local directory tree. Lists regular files only (symlinks, sockets,
 /// FIFOs and device nodes are skipped), keyed by canonical absolute path,
-/// with BLAKE3, MD5 and SHA-1 computed in one read per file.
+/// with BLAKE3, MD5 and SHA-1 computed in one read per file, and the
+/// capture time and camera of photos and videos ([`crate::media`]).
 pub struct LocalSource {
     name: String,
     root: PathBuf,
@@ -109,6 +111,11 @@ fn local_entry(source: &str, path: &Path, provenance: &Provenance) -> Result<Ent
     entry.hashes = hash_all_file(path)?;
     entry.mime = Some(content::get_type(path)?);
     entry.provenance = provenance.clone();
+    // Photos and videos only: other files cost nothing extra. Reads just the
+    // metadata, right after hashing put the file in the page cache.
+    if media::is_capture_name(path) {
+        entry.capture = media::read_file(path);
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;

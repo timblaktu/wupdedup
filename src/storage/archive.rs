@@ -5,7 +5,11 @@
 //!   every member is hashed (BLAKE3 + MD5 + SHA-1, as local files) by
 //!   streaming it out of the zip, never extracting it to disk; the CRC-32
 //!   the zip stores is kept as a fourth digest (`crc32`, the one rclone's
-//!   `:archive:` backend lists);
+//!   `:archive:` backend lists). Photos and videos also get their capture
+//!   metadata ([`crate::media`]), parsed from the first
+//!   [`media::CAPTURE_PREFIX_LEN`] bytes kept while hashing (no second
+//!   read; metadata beyond that prefix, such as a video's `moov` box at the
+//!   end, is not found);
 //! - a zip in a cloud, listed by `RcloneSource` on `:archive:<remote path>`
 //!   (rclone's archive backend; it lists CRC-32 only, so its members need a
 //!   download before they can match by MD5).
@@ -54,6 +58,7 @@ use zip::ZipArchive;
 
 use crate::content;
 use crate::db::path_bytes;
+use crate::media;
 use crate::storage::hash::{HashKind, LOCAL_HASHES, hash_all};
 use crate::storage::{Caps, Entry, EntryStream, Provenance, Reader, Source};
 
@@ -308,17 +313,19 @@ fn member_mtime(file: &zip::read::ZipFile<'_, File>) -> Option<jiff::Timestamp> 
         .map(|z| z.timestamp())
 }
 
-/// A reader that keeps the first [`content::HEAD_LEN`] bytes read through
-/// it, for type detection while hashing.
+/// A reader that keeps the first `keep` bytes read through it: at least
+/// [`content::HEAD_LEN`] for type detection, [`media::CAPTURE_PREFIX_LEN`]
+/// for photos and videos, whose capture metadata is parsed from them.
 struct HeadReader<R> {
     inner: R,
     head: Vec<u8>,
+    keep: usize,
 }
 
 impl<R: Read> Read for HeadReader<R> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         let n = self.inner.read(buf)?;
-        let room = content::HEAD_LEN.saturating_sub(self.head.len());
+        let room = self.keep.saturating_sub(self.head.len());
         self.head.extend_from_slice(&buf[..n.min(room)]);
         Ok(n)
     }
@@ -517,19 +524,33 @@ impl ArchiveSource {
         let mtime = member_mtime(&file);
         let crc32 = file.crc32();
         let size = file.size();
+        let is_media = media::is_capture_name(Path::new(&member.name));
+        let keep = if is_media {
+            media::CAPTURE_PREFIX_LEN
+        } else {
+            content::HEAD_LEN
+        };
         // Reading to the end also checks the member's CRC-32.
         let mut reader = HeadReader {
             inner: file,
-            head: Vec::with_capacity(content::HEAD_LEN),
+            head: Vec::with_capacity(keep.min(size as usize)),
+            keep,
         };
         let mut hashes = hash_all(&mut reader)?;
         hashes.insert(HashKind::Other("crc32".into()), format!("{crc32:08x}"));
         let mut entry = Entry::new(&self.name, member_key(&self.zip, &member.name), size);
         entry.mtime = mtime;
         entry.hashes = hashes;
-        entry.mime = Some(content::type_of(&reader.head, Path::new(&member.name)));
+        let head = reader.head;
+        entry.mime = Some(content::type_of(
+            &head[..head.len().min(content::HEAD_LEN)],
+            Path::new(&member.name),
+        ));
         entry.provenance = self.provenance.clone();
         entry.meta = member.meta.clone();
+        if is_media {
+            entry.capture = media::read_bytes(head, &member.name);
+        }
         Ok(entry)
     }
 

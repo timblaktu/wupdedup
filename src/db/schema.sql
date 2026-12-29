@@ -52,3 +52,21 @@ CREATE TABLE hashes (
   PRIMARY KEY (file_id, algo)
 ) STRICT;
 CREATE INDEX hashes_value ON hashes(algo, value);
+
+-- Capture time and camera of a photo or video, read from its EXIF or
+-- QuickTime metadata during the scan (src/media). At most one per file;
+-- replaced with the file's hashes on every upsert. time is the wall clock
+-- 'YYYY-MM-DDTHH:MM:SS' for images, the UTC instant '...Z' for videos;
+-- subsec holds the sub-second digits (trailing zeros removed). Grouped by
+-- src/similarity into the plan's review section, never acted on.
+CREATE TABLE captures (
+  file_id    INTEGER PRIMARY KEY REFERENCES files(id) ON DELETE CASCADE,
+  kind       TEXT NOT NULL,               -- 'image' | 'video'
+  time       TEXT NOT NULL,
+  subsec     TEXT,
+  utc_offset TEXT,                        -- OffsetTimeOriginal ('+02:00')
+  make       TEXT,
+  model      TEXT,
+  serial     TEXT                         -- BodySerialNumber
+) STRICT;
+CREATE INDEX captures_time ON captures(time);

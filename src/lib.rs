@@ -4,6 +4,7 @@ pub mod db;
 pub mod dedupe;
 pub mod journal;
 pub mod logging;
+pub mod media;
 pub mod plan;
 pub mod profiler;
 pub mod storage;
