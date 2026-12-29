@@ -21,7 +21,7 @@ async-trait = "0.1"
 anyhow = "1.0"
 
 # Database
-redb = "2.2"
+rusqlite = { version = "0.44", features = ["bundled"] }
 
 # Configuration
 config = "0.15"

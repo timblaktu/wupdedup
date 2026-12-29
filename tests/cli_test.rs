@@ -819,3 +819,46 @@ fn test_dedupe_symlink_strategy() -> Result<()> {
 
     Ok(())
 }
+
+#[test]
+fn test_stats_and_dedupe_never_create_an_index() -> Result<()> {
+    let temp_dir = TempDir::new()?;
+    let db_file = temp_dir.path().join("missing.db");
+    for cmd in ["stats", "dedupe"] {
+        Command::cargo_bin("wupdedup")?
+            .arg("--db-file")
+            .arg(&db_file)
+            .arg(cmd)
+            .assert()
+            .failure()
+            .stderr(predicate::str::contains("run `wupdedup scan` first"));
+        assert!(!db_file.exists(), "{cmd} created {}", db_file.display());
+    }
+    Ok(())
+}
+
+#[test]
+fn test_old_index_format_says_delete_and_rescan() -> Result<()> {
+    let temp_dir = TempDir::new()?;
+    let test_dir = temp_dir.path().join("test_files");
+    fs::create_dir_all(&test_dir)?;
+    fs::write(test_dir.join("a.txt"), "a")?;
+    // Not a SQLite file, like an index written by the redb-based versions.
+    let db_file = temp_dir.path().join("old.db");
+    fs::write(&db_file, vec![0xABu8; 8192])?;
+
+    for args in [
+        vec!["stats"],
+        vec!["scan", "--local", test_dir.to_str().unwrap()],
+    ] {
+        Command::cargo_bin("wupdedup")?
+            .arg("--db-file")
+            .arg(&db_file)
+            .args(&args)
+            .assert()
+            .failure()
+            .stderr(predicate::str::contains("Index format changed"))
+            .stderr(predicate::str::contains("rescan"));
+    }
+    Ok(())
+}

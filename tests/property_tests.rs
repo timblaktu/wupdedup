@@ -5,7 +5,14 @@ use proptest::prelude::*;
 use std::collections::HashMap;
 use tempfile::tempdir;
 use wupdedup::config::LocalConfig;
+use wupdedup::db::{DB, FileRow};
 use wupdedup::storage::local::LocalStrategy;
+
+/// Index row whose size and digest are derived from `value`.
+fn row_for(key: &str, value: &[u8]) -> FileRow {
+    let hex: String = value.iter().map(|b| format!("{b:02x}")).collect();
+    FileRow::new(key, value.len() as u64).with_hash("blake3", &hex)
+}
 
 // Property: Hash function is deterministic
 proptest! {
@@ -62,24 +69,22 @@ proptest! {
             1..50
         )
     ) {
-        let temp_dir = tempdir().unwrap();
-        let db_path = temp_dir.path().join("test.db");
-
-        let db = wupdedup::db::DB::init(db_path.to_str().unwrap()).unwrap();
+        let db = DB::open_in_memory().unwrap();
         let bucket = db.bucket("test").unwrap();
 
         let mut expected = HashMap::new();
 
-        // Apply all operations
+        // Apply all operations; a later put of the same key replaces the row
         for (key, value) in &operations {
-            bucket.put(key, value).unwrap();
-            expected.insert(key.clone(), value.clone());
+            let row = row_for(key, value);
+            bucket.put(&row).unwrap();
+            expected.insert(key.clone(), row);
         }
 
-        // Verify all values match expected
-        for (key, expected_value) in &expected {
+        // Verify all rows match expected
+        for (key, expected_row) in &expected {
             let actual = bucket.get(key).unwrap();
-            prop_assert_eq!(actual.as_ref(), Some(expected_value));
+            prop_assert_eq!(actual.as_ref(), Some(expected_row));
         }
 
         // Verify count matches
@@ -124,9 +129,7 @@ proptest! {
         use std::sync::Arc;
         use std::thread;
 
-        let temp_dir = tempdir().unwrap();
-        let db_path = temp_dir.path().join("test.db");
-        let db = Arc::new(wupdedup::db::DB::init(db_path.to_str().unwrap()).unwrap());
+        let db = Arc::new(DB::open_in_memory().unwrap());
 
         let mut handles = vec![];
 
@@ -138,7 +141,7 @@ proptest! {
                 for op_id in 0..operations_per_thread {
                     let key = format!("key_{}", op_id);
                     let value = format!("thread_{}_op_{}", thread_id, op_id);
-                    bucket.put(&key, value.as_bytes()).unwrap();
+                    bucket.put(&row_for(&key, value.as_bytes())).unwrap();
                 }
             });
             handles.push(handle);
@@ -158,7 +161,7 @@ proptest! {
                 let key = format!("key_{}", op_id);
                 let expected = format!("thread_{}_op_{}", thread_id, op_id);
                 let actual = bucket.get(&key).unwrap().unwrap();
-                prop_assert_eq!(actual, expected.as_bytes());
+                prop_assert_eq!(actual, row_for(&key, expected.as_bytes()));
             }
         }
     }
@@ -228,7 +231,7 @@ fn prop_scan_reproducible() {
 
         // First scan
         let db_path1 = temp_dir.path().join("db1.db");
-        let db1 = wupdedup::db::DB::init(db_path1.to_str().unwrap()).unwrap();
+        let db1 = DB::init(db_path1.to_str().unwrap()).unwrap();
         let bucket1 = db1.bucket("test").unwrap();
 
         let config = LocalConfig {
@@ -242,7 +245,7 @@ fn prop_scan_reproducible() {
 
         // Second scan
         let db_path2 = temp_dir.path().join("db2.db");
-        let db2 = wupdedup::db::DB::init(db_path2.to_str().unwrap()).unwrap();
+        let db2 = DB::init(db_path2.to_str().unwrap()).unwrap();
         let bucket2 = db2.bucket("test").unwrap();
 
         let strategy2 = Arc::new(LocalStrategy::new(config));
@@ -306,16 +309,14 @@ proptest! {
     ) {
         use std::collections::HashSet;
 
-        let temp_dir = tempdir().unwrap();
-        let db_path = temp_dir.path().join("test.db");
-        let db = wupdedup::db::DB::init(db_path.to_str().unwrap()).unwrap();
+        let db = DB::open_in_memory().unwrap();
         let bucket = db.bucket("test").unwrap();
 
         let mut expected_keys = HashSet::new();
 
         for (is_put, key, value) in operations {
             if is_put {
-                bucket.put(&key, &value).unwrap();
+                bucket.put(&row_for(&key, &value)).unwrap();
                 expected_keys.insert(key.clone());
             } else {
                 bucket.delete(&key).unwrap();
@@ -324,7 +325,7 @@ proptest! {
 
             // Verify consistency after each operation
             for expected_key in &expected_keys {
-                prop_assert!(bucket.exists(expected_key).unwrap());
+                prop_assert!(bucket.get(expected_key).unwrap().is_some());
             }
         }
 

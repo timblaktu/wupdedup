@@ -1,10 +1,9 @@
 use anyhow::Result;
 use async_trait::async_trait;
-use serde::{Deserialize, Serialize};
 use tracing::{debug, info, warn};
 
 use crate::config::SmugMugConfig;
-use crate::db::FileMetadata;
+use crate::db::FileRow;
 use crate::storage::{StorageStrategy, StorageStrategyContext};
 
 /// Mock SmugMug strategy for testing without real API credentials
@@ -44,12 +43,9 @@ impl MockSmugMugStrategy {
     fn generate_mock_images(&self, album: &MockAlbum) -> Vec<MockImage> {
         (0..album.image_count)
             .map(|i| MockImage {
-                filename: format!("IMG_{:04}.jpg", i + 1),
                 key: format!("{}_{:03}", album.key, i),
                 size: 1024 * (100 + i as u64 * 50), // Varying sizes
                 md5: format!("{:032x}", i * 12345), // Fake but consistent hash
-                width: 1920 + (i as u32 * 100),
-                height: 1080 + (i as u32 * 50),
                 last_updated: format!("2024-{:02}-{:02}T00:00:00Z", (i % 12) + 1, (i % 28) + 1),
             })
             .collect()
@@ -69,6 +65,11 @@ impl StorageStrategy for MockSmugMugStrategy {
         info!("MOCK: Found {} albums", albums.len());
         context.node_count = albums.len();
 
+        let mut writer = context
+            .bucket
+            .as_ref()
+            .map(|b| b.begin_scan(None))
+            .transpose()?;
         let mut total_images = 0;
 
         for album in &albums {
@@ -88,31 +89,25 @@ impl StorageStrategy for MockSmugMugStrategy {
             );
 
             // Store mock image data in database
-            if let Some(ref bucket) = context.bucket {
+            if let Some(writer) = writer.as_mut() {
                 for image in &images {
-                    let file_info = FileInfo {
-                        path: format!("smugmug://{}/{}", album.name, image.filename),
-                        size: image.size,
-                        hash: image.md5.clone(),
-                        file_type: "image".to_string(),
-                        modified: image.last_updated.clone(),
-                        width: Some(image.width),
-                        height: Some(image.height),
-                    };
-
                     let key = format!("smugmug:{}:{}", album.key, image.key);
-                    let metadata = FileMetadata {
-                        hash: Some(file_info.hash.clone()),
-                        size: Some(file_info.size),
-                        file_type: Some(file_info.file_type.clone()),
-                    };
-
-                    let serialized = serde_json::to_vec(&file_info)?;
-                    bucket.put_with_indexes(&key, &serialized, Some(metadata))?;
+                    let mut row = FileRow::new(key, image.size).with_hash("md5", &image.md5);
+                    row.mime = Some("image".to_string());
+                    row.mtime_ns = image
+                        .last_updated
+                        .parse::<jiff::Timestamp>()
+                        .ok()
+                        .and_then(|t| i64::try_from(t.as_nanosecond()).ok());
+                    writer.put(row)?;
                 }
             }
 
             total_images += images.len();
+        }
+
+        if let Some(writer) = writer {
+            writer.finish()?;
         }
 
         context.file_count = total_images;
@@ -138,27 +133,10 @@ struct MockAlbum {
 
 #[derive(Debug)]
 struct MockImage {
-    filename: String,
     key: String,
     size: u64,
     md5: String,
-    width: u32,
-    height: u32,
     last_updated: String,
-}
-
-// Reuse FileInfo from main implementation
-#[derive(Debug, Serialize, Deserialize, Clone)]
-pub struct FileInfo {
-    pub path: String,
-    pub size: u64,
-    pub hash: String,
-    pub file_type: String,
-    pub modified: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub width: Option<u32>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub height: Option<u32>,
 }
 
 #[cfg(test)]
@@ -232,8 +210,7 @@ mod tests {
         assert_eq!(images.len(), 3);
 
         // Verify each image has unique properties
-        for (i, image) in images.iter().enumerate() {
-            assert_eq!(image.filename, format!("IMG_{:04}.jpg", i + 1));
+        for image in &images {
             assert!(image.size > 0);
             assert!(!image.md5.is_empty());
         }

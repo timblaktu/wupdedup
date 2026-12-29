@@ -188,12 +188,10 @@ async fn run_dedupe(
 ) -> Result<()> {
     info!("Starting deduplication analysis");
 
-    // Initialize database
-    let db = db::DB::init(&config.db_file)?;
-
-    // Get all buckets from the database directly
-    // For now, we'll check known bucket names (local, smugmug)
-    let bucket_names = vec!["local", "smugmug"];
+    // The index is only read here: open it read-only so a typo in
+    // --db-file never creates an empty index.
+    let db = db::DB::open(&config.db_file, db::Mode::ReadOnly)?;
+    let bucket_names = db.source_names()?;
 
     let mut total_duplicate_groups = 0;
     let mut total_duplicate_files = 0;
@@ -204,14 +202,9 @@ async fn run_dedupe(
 
     for bucket_name in &bucket_names {
         let bucket = db.bucket(bucket_name)?;
-
-        // Skip if bucket has no entries
-        if bucket.count()? == 0 {
-            continue;
-        }
-
-        // Use the indexed find_duplicates method
-        let duplicates = bucket.find_duplicates()?;
+        // Grouped in SQL (GROUP BY digest, size HAVING count(*) > 1),
+        // within this bucket only.
+        let duplicates = bucket.duplicate_groups()?;
 
         if duplicates.is_empty() {
             continue;
@@ -220,26 +213,18 @@ async fn run_dedupe(
         any_duplicates_found = true;
         println!("\n--- Storage: {} ---", bucket_name);
 
-        for (hash, files) in &duplicates {
+        for group in &duplicates {
             total_duplicate_groups += 1;
-            total_duplicate_files += files.len() - 1; // Count extras only
+            total_duplicate_files += group.files.len() - 1; // Count extras only
+            // All but the first copy are wasted space
+            total_space_wasted += group.size * (group.files.len() as u64 - 1);
 
+            let hash = &group.hash;
             println!("\nHash: {}", &hash[..16.min(hash.len())]); // Show first 16 chars of hash
-            println!("Files ({}):", files.len());
+            println!("Files ({}):", group.files.len());
 
-            for (idx, file_key) in files.iter().enumerate() {
-                println!("  {}", file_key);
-
-                // Get file size for space calculation
-                if idx > 0 {
-                    // Count all but the first as wasted space
-                    if let Ok(Some(value)) = bucket.get(file_key)
-                        && let Ok(file_info) = serde_json::from_slice::<serde_json::Value>(&value)
-                        && let Some(size) = file_info.get("size").and_then(|s| s.as_u64())
-                    {
-                        total_space_wasted += size;
-                    }
-                }
+            for file in &group.files {
+                println!("  {}", file.key());
             }
         }
     }
@@ -294,37 +279,27 @@ async fn run_dedupe(
             for bucket_name in &bucket_names {
                 let bucket = db.bucket(bucket_name)?;
 
-                if bucket.count()? == 0 {
-                    continue;
-                }
-
-                let duplicates = bucket.find_duplicates()?;
-
-                for (hash, file_keys) in duplicates {
-                    // Load the index records; the engine re-checks each one
-                    // against the disk before acting.
+                for group in bucket.duplicate_groups()? {
+                    let hash = &group.hash;
+                    // Rebuild the scan records; the engine re-checks each one
+                    // against the disk before acting. Rows that are not local
+                    // files (no BLAKE3 digest or mtime, e.g. SmugMug) are
+                    // skipped.
                     let mut records: Vec<FileInfo> = Vec::new();
 
-                    for key in &file_keys {
-                        match bucket.get(key) {
-                            Ok(Some(data)) => match serde_json::from_slice::<FileInfo>(&data) {
-                                Ok(file_info) => {
-                                    // lstat: a dangling symlink still counts as present
-                                    if std::fs::symlink_metadata(&file_info.path).is_ok() {
-                                        records.push(file_info);
-                                    } else {
-                                        warn!("File no longer exists: {:?}", file_info.path);
-                                    }
+                    for row in &group.files {
+                        match FileInfo::from_row(row) {
+                            Ok(file_info) => {
+                                // lstat: a dangling symlink still counts as present
+                                if std::fs::symlink_metadata(&file_info.path).is_ok() {
+                                    records.push(file_info);
+                                } else {
+                                    warn!("File no longer exists: {:?}", file_info.path);
                                 }
-                                Err(e) => {
-                                    warn!(
-                                        "Failed to deserialize file info for key '{}': {}",
-                                        key, e
-                                    );
-                                }
-                            },
-                            Ok(None) => warn!("Index entry without a record: '{}'", key),
-                            Err(e) => warn!("Failed to read record '{}': {}", key, e),
+                            }
+                            Err(e) => {
+                                warn!("Not a local file record '{}': {:#}", row.key(), e);
+                            }
                         }
                     }
 
@@ -379,11 +354,8 @@ async fn run_dedupe(
 async fn show_stats(config: &config::Config) -> Result<()> {
     info!("Gathering statistics");
 
-    // Initialize database
-    let db = db::DB::init(&config.db_file)?;
-
-    // Get all buckets from the database directly
-    let bucket_names = vec!["local", "smugmug", "test", "bucket1", "bucket2"];
+    let db = db::DB::open(&config.db_file, db::Mode::ReadOnly)?;
+    let bucket_names = db.source_names()?;
 
     for bucket_name in &bucket_names {
         let bucket = db.bucket(bucket_name)?;
