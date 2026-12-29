@@ -3,7 +3,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use tracing::{error, info, warn};
 
-use crate::storage::local::{FileInfo, hash_file};
+use crate::db::path_bytes;
+use crate::storage::Mutator;
+use crate::storage::local::{FileInfo, LocalFs, hash_file};
 
 #[derive(Debug, Clone)]
 pub enum DedupeStrategy {
@@ -13,14 +15,32 @@ pub enum DedupeStrategy {
     Archive(PathBuf), // Move duplicates to archive directory with metadata
 }
 
+/// Applies a strategy to groups of local duplicates. Every delete and move
+/// goes through a [`Mutator`] (local filesystem by default), and only after
+/// the safety gate passed for that duplicate.
 pub struct DedupeEngine {
     strategy: DedupeStrategy,
     dry_run: bool,
+    mutator: Box<dyn Mutator>,
 }
 
 impl DedupeEngine {
     pub fn new(strategy: DedupeStrategy, dry_run: bool) -> Self {
-        Self { strategy, dry_run }
+        Self::with_mutator(strategy, dry_run, Box::new(LocalFs))
+    }
+
+    /// Engine whose deletes and moves go through `mutator`. The paths it is
+    /// given are local paths: the gate checks them on the local disk.
+    pub fn with_mutator(
+        strategy: DedupeStrategy,
+        dry_run: bool,
+        mutator: Box<dyn Mutator>,
+    ) -> Self {
+        Self {
+            strategy,
+            dry_run,
+            mutator,
+        }
     }
 
     /// Process a group of duplicate files.
@@ -145,8 +165,7 @@ impl DedupeEngine {
 
         match &self.strategy {
             DedupeStrategy::Delete => {
-                fs::remove_file(duplicate)
-                    .with_context(|| format!("Failed to delete {}", duplicate.display()))?;
+                self.mutator.delete(&path_bytes(duplicate))?;
                 info!("Deleted: {}", duplicate.display());
                 Ok(DedupeAction::Deleted)
             }
@@ -156,9 +175,6 @@ impl DedupeEngine {
                     .file_name()
                     .ok_or_else(|| anyhow::anyhow!("Invalid file name"))?;
                 let target_path = target_dir.join(file_name);
-
-                // Create target directory if it doesn't exist
-                fs::create_dir_all(target_dir)?;
 
                 // Add timestamp if file already exists at target
                 let final_target = if target_path.exists() {
@@ -180,13 +196,9 @@ impl DedupeEngine {
                     target_path
                 };
 
-                fs::rename(duplicate, &final_target).with_context(|| {
-                    format!(
-                        "Failed to move {} to {}",
-                        duplicate.display(),
-                        final_target.display()
-                    )
-                })?;
+                // Creates the target directory; never overwrites.
+                self.mutator
+                    .move_to(&path_bytes(duplicate), &path_bytes(&final_target))?;
                 info!(
                     "Moved: {} -> {}",
                     duplicate.display(),
@@ -242,22 +254,13 @@ impl DedupeEngine {
             }
 
             DedupeStrategy::Archive(archive_dir) => {
-                // Similar to Move but preserves directory structure
+                // Similar to Move but preserves directory structure. An
+                // existing file at the target is never replaced: the move
+                // fails and the duplicate stays.
                 let relative_path = duplicate.strip_prefix("/").unwrap_or(duplicate);
                 let target_path = archive_dir.join(relative_path);
-
-                // Create parent directories
-                if let Some(parent) = target_path.parent() {
-                    fs::create_dir_all(parent)?;
-                }
-
-                fs::rename(duplicate, &target_path).with_context(|| {
-                    format!(
-                        "Failed to archive {} to {}",
-                        duplicate.display(),
-                        target_path.display()
-                    )
-                })?;
+                self.mutator
+                    .move_to(&path_bytes(duplicate), &path_bytes(&target_path))?;
                 info!(
                     "Archived: {} -> {}",
                     duplicate.display(),
@@ -795,6 +798,74 @@ mod tests {
         assert_eq!(result.failed, 1);
         assert!(fs::symlink_metadata(&dup).unwrap().is_file());
         assert_eq!(fs::read_to_string(&dup).unwrap(), "content");
+    }
+
+    /// Mutator that records calls and changes nothing.
+    #[derive(Default, Clone)]
+    struct Recorder(std::sync::Arc<std::sync::Mutex<Vec<String>>>);
+
+    impl Mutator for Recorder {
+        fn delete(&self, path: &[u8]) -> Result<()> {
+            self.0
+                .lock()
+                .unwrap()
+                .push(format!("delete {}", String::from_utf8_lossy(path)));
+            Ok(())
+        }
+        fn move_to(&self, from: &[u8], to: &[u8]) -> Result<()> {
+            self.0.lock().unwrap().push(format!(
+                "move {} {}",
+                String::from_utf8_lossy(from),
+                String::from_utf8_lossy(to)
+            ));
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn test_actions_go_through_the_mutator_only_after_the_gate() {
+        let recorder = Recorder::default();
+        let engine =
+            DedupeEngine::with_mutator(DedupeStrategy::Delete, false, Box::new(recorder.clone()));
+        let temp_dir = TempDir::new().unwrap();
+        let keep = temp_dir.path().join("a.txt");
+        let ok = temp_dir.path().join("b.txt");
+        let changed = temp_dir.path().join("c.txt");
+        for p in [&keep, &ok, &changed] {
+            fs::write(p, "same").unwrap();
+        }
+        let recs = records(&[keep.clone(), ok.clone(), changed.clone()]);
+        rewrite_keep_mtime(&changed, "diff");
+
+        let result = engine.process_duplicates(&recs).unwrap();
+        assert_eq!(result.deleted, 1);
+        assert_eq!(result.refused.len(), 1);
+        // Only the duplicate that passed the gate reached the mutator.
+        assert_eq!(
+            *recorder.0.lock().unwrap(),
+            vec![format!("delete {}", ok.display())]
+        );
+        assert!(ok.exists(), "the recorder changes nothing");
+    }
+
+    #[test]
+    fn test_archive_never_overwrites_an_existing_target() {
+        let temp_dir = TempDir::new().unwrap();
+        let archive = temp_dir.path().join("archive");
+        let engine = DedupeEngine::new(DedupeStrategy::Archive(archive.clone()), false);
+        let keep = temp_dir.path().join("a.txt");
+        let dup = temp_dir.path().join("b.txt");
+        fs::write(&keep, "same").unwrap();
+        fs::write(&dup, "same").unwrap();
+        let recs = records(&[keep.clone(), dup.clone()]);
+        let target = archive.join(dup.strip_prefix("/").unwrap());
+        fs::create_dir_all(target.parent().unwrap()).unwrap();
+        fs::write(&target, "older archived file").unwrap();
+
+        let result = engine.process_duplicates(&recs).unwrap();
+        assert_eq!(result.failed, 1);
+        assert!(dup.exists());
+        assert_eq!(fs::read_to_string(&target).unwrap(), "older archived file");
     }
 
     #[test]

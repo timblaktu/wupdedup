@@ -308,6 +308,8 @@ fn test_dedupe_finds_identical_files() -> Result<()> {
         .assert()
         .success()
         .stdout(predicate::str::contains("Files (3)"))
+        // Each file has BLAKE3, MD5 and SHA-1: still one group, not three.
+        .stdout(predicate::str::contains("Total duplicate groups: 1"))
         .stdout(predicate::str::contains("copy1.txt"))
         .stdout(predicate::str::contains("copy2.txt"))
         .stdout(predicate::str::contains("copy3.txt"));
@@ -963,5 +965,85 @@ fn test_env_nested_key_sets_local_root() -> Result<()> {
         .assert()
         .success()
         .stdout(predicate::str::contains("2 files indexed"));
+    Ok(())
+}
+
+/// Rows of a non-local source are never acted on as local paths, even when
+/// they carry a BLAKE3 digest and an mtime and the paths exist on disk.
+#[test]
+fn test_dedupe_never_acts_on_non_local_sources() -> Result<()> {
+    use wupdedup::db::{DB, FileRow, path_bytes};
+    use wupdedup::storage::local::FileInfo;
+
+    let temp_dir = TempDir::new()?;
+    let a = temp_dir.path().join("a.txt");
+    let b = temp_dir.path().join("b.txt");
+    fs::write(&a, "same")?;
+    fs::write(&b, "same")?;
+    let db_file = temp_dir.path().join("test.db");
+    {
+        let db = DB::init(db_file.to_str().unwrap())?;
+        let bucket = db.source_bucket("remote", "rclone")?;
+        for p in [&a, &b] {
+            let info = FileInfo::from_path(p)?;
+            let mut row = FileRow::new(path_bytes(p), info.size).with_hash("blake3", &info.hash);
+            row.mtime_ns = i64::try_from(info.modified.as_nanosecond()).ok();
+            bucket.put(&row)?;
+        }
+    }
+
+    wupdedup(temp_dir.path())?
+        .arg("--db-file")
+        .arg(db_file.to_str().unwrap())
+        .arg("dedupe")
+        .arg("--strategy")
+        .arg("delete")
+        .arg("--yes")
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("Total duplicate groups: 1"))
+        .stdout(predicate::str::contains("deleted: 0"));
+    assert!(a.exists() && b.exists());
+    Ok(())
+}
+
+/// A local file and a SmugMug entry with the same size and MD5 are reported
+/// as one file in two sources.
+#[test]
+fn test_dedupe_reports_cross_source_matches() -> Result<()> {
+    use wupdedup::db::{DB, FileRow};
+
+    let temp_dir = TempDir::new()?;
+    let test_dir = temp_dir.path().join("photos");
+    fs::create_dir_all(&test_dir)?;
+    fs::write(test_dir.join("img.jpg"), "abc")?;
+    let db_file = temp_dir.path().join("test.db");
+
+    wupdedup(temp_dir.path())?
+        .arg("--db-file")
+        .arg(db_file.to_str().unwrap())
+        .arg("scan")
+        .arg("--local")
+        .arg(test_dir.to_str().unwrap())
+        .assert()
+        .success();
+    {
+        let db = DB::init(db_file.to_str().unwrap())?;
+        db.source_bucket("smugmug", "smugmug")?.put(
+            &FileRow::new("smugmug:album:img", 3)
+                .with_hash("md5", "900150983cd24fb0d6963f7d28e17f72"),
+        )?;
+    }
+
+    wupdedup(temp_dir.path())?
+        .arg("--db-file")
+        .arg(db_file.to_str().unwrap())
+        .arg("dedupe")
+        .arg("--show-only")
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("Same file in several sources"))
+        .stdout(predicate::str::contains("[smugmug] smugmug:album:img"))
+        .stdout(predicate::str::contains("img.jpg"));
     Ok(())
 }

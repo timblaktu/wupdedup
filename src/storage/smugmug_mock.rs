@@ -1,15 +1,18 @@
-use anyhow::Result;
+use anyhow::{Result, bail};
 use async_trait::async_trait;
+use futures_util::StreamExt;
+use futures_util::stream;
 use tracing::{debug, info, warn};
 
 use crate::config::SmugMugConfig;
-use crate::db::FileRow;
-use crate::storage::{StorageStrategy, StorageStrategyContext};
+use crate::storage::smugmug::SOURCE_NAME;
+use crate::storage::{Caps, Entry, EntryStream, HashKind, Reader, Source};
 
-/// Mock SmugMug strategy for testing without real API credentials
-pub struct MockSmugMugStrategy;
+/// Mock SmugMug source for testing without real API credentials. Retired
+/// with the raw client in plan 002 P6.
+pub struct MockSmugMugSource;
 
-impl MockSmugMugStrategy {
+impl MockSmugMugSource {
     /// The mock ignores the credentials; the config parameter keeps the
     /// constructor interchangeable with the real strategy.
     pub fn new(_config: SmugMugConfig) -> Result<Self> {
@@ -49,77 +52,59 @@ impl MockSmugMugStrategy {
             })
             .collect()
     }
-}
 
-#[async_trait]
-impl StorageStrategy for MockSmugMugStrategy {
-    async fn scan_tree(&self, context: &mut StorageStrategyContext) -> Result<()> {
-        warn!("MOCK MODE: Starting simulated SmugMug scan (no real API calls)");
-
-        // Simulate authentication delay
-        tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
-        info!("MOCK: Authenticated as user: mock_user");
-
+    /// The fixed mock library as entries.
+    fn mock_entries(&self) -> Vec<Entry> {
+        warn!("MOCK MODE: simulated SmugMug listing (no real API calls)");
         let albums = self.generate_mock_albums();
-        info!("MOCK: Found {} albums", albums.len());
-        context.node_count = albums.len();
-
-        let mut writer = context
-            .bucket
-            .as_ref()
-            .map(|b| b.begin_scan(None))
-            .transpose()?;
-        let mut total_images = 0;
-
+        let mut entries = Vec::new();
         for album in &albums {
             debug!(
                 "MOCK: Processing album: {} (key: {})",
                 album.name, album.key
             );
-
-            // Simulate API delay
-            tokio::time::sleep(tokio::time::Duration::from_millis(50)).await;
-
-            let images = self.generate_mock_images(album);
-            debug!(
-                "MOCK: Found {} images in album {}",
-                images.len(),
-                album.name
-            );
-
-            // Store mock image data in database
-            if let Some(writer) = writer.as_mut() {
-                for image in &images {
-                    let key = format!("smugmug:{}:{}", album.key, image.key);
-                    let mut row = FileRow::new(key, image.size).with_hash("md5", &image.md5);
-                    row.mime = Some("image".to_string());
-                    row.mtime_ns = image
-                        .last_updated
-                        .parse::<jiff::Timestamp>()
-                        .ok()
-                        .and_then(|t| i64::try_from(t.as_nanosecond()).ok());
-                    writer.put(row)?;
-                }
+            for image in self.generate_mock_images(album) {
+                let key = format!("smugmug:{}:{}", album.key, image.key);
+                let mut entry =
+                    Entry::new(SOURCE_NAME, key, image.size).with_hash(HashKind::Md5, image.md5);
+                entry.id = Some(image.key);
+                entry.mime = Some("image".to_string());
+                entry.mtime = image.last_updated.parse::<jiff::Timestamp>().ok();
+                entries.push(entry);
             }
-
-            total_images += images.len();
         }
-
-        if let Some(writer) = writer {
-            writer.finish()?;
-        }
-
-        context.file_count = total_images;
         warn!(
-            "MOCK MODE: Scan complete - {} albums, {} images (no real data fetched)",
-            context.node_count, total_images
+            "MOCK MODE: {} albums, {} images (no real data fetched)",
+            albums.len(),
+            entries.len()
         );
+        entries
+    }
+}
 
-        Ok(())
+#[async_trait]
+impl Source for MockSmugMugSource {
+    fn name(&self) -> &str {
+        SOURCE_NAME
     }
 
-    fn name(&self) -> &str {
-        "smugmug_mock"
+    fn kind(&self) -> &'static str {
+        "smugmug"
+    }
+
+    fn caps(&self) -> Caps {
+        Caps {
+            hashes: vec![HashKind::Md5],
+            ..Caps::default()
+        }
+    }
+
+    fn list(&self) -> EntryStream<'_> {
+        stream::iter(self.mock_entries().into_iter().map(Ok)).boxed()
+    }
+
+    async fn open(&self, _path: &[u8]) -> Result<Reader> {
+        bail!("the mock SmugMug source has no content")
     }
 }
 
@@ -142,8 +127,7 @@ struct MockImage {
 mod tests {
     use super::*;
     use crate::db::DB;
-    use std::sync::Arc;
-    use tempfile::tempdir;
+    use crate::storage::scan_source;
 
     fn create_mock_config() -> SmugMugConfig {
         SmugMugConfig {
@@ -158,35 +142,21 @@ mod tests {
 
     #[tokio::test]
     async fn test_mock_smugmug_scan() {
-        let config = create_mock_config();
-        let strategy = Arc::new(MockSmugMugStrategy::new(config).unwrap());
-        let mut context = StorageStrategyContext::new(strategy.clone(), "smugmug_mock".to_string());
+        let source = MockSmugMugSource::new(create_mock_config()).unwrap();
+        let db = DB::open_in_memory().unwrap();
 
-        // Create temporary database
-        let temp_dir = tempdir().unwrap();
-        let db_path = temp_dir.path().join("test.db");
-        let db = DB::init(db_path.to_str().unwrap()).unwrap();
-        let bucket = db.bucket("mock_test").unwrap();
-        context.set_bucket(bucket);
+        let report = scan_source(&source, &db).await.unwrap();
+        assert_eq!(report.entries, 16); // 5 + 3 + 8 images
 
-        // Run mock scan
-        let result = context.scan_tree().await;
-        assert!(result.is_ok());
-
-        // Verify results
-        assert_eq!(context.node_count, 3); // 3 mock albums
-        assert_eq!(context.file_count, 16); // 5 + 3 + 8 images
-
-        // Verify data was stored in database
-        let bucket = db.bucket("mock_test").unwrap();
-        let count = bucket.count().unwrap();
-        assert_eq!(count, 16);
+        let bucket = db.bucket("smugmug").unwrap();
+        assert_eq!(bucket.count().unwrap(), 16);
+        assert_eq!(bucket.kind().unwrap().as_deref(), Some("smugmug"));
     }
 
     #[test]
     fn test_mock_album_generation() {
         let config = create_mock_config();
-        let strategy = MockSmugMugStrategy::new(config).unwrap();
+        let strategy = MockSmugMugSource::new(config).unwrap();
 
         let albums = strategy.generate_mock_albums();
         assert_eq!(albums.len(), 3);
@@ -197,7 +167,7 @@ mod tests {
     #[test]
     fn test_mock_image_generation() {
         let config = create_mock_config();
-        let strategy = MockSmugMugStrategy::new(config).unwrap();
+        let strategy = MockSmugMugSource::new(config).unwrap();
 
         let album = MockAlbum {
             name: "Test Album".to_string(),

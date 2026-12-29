@@ -23,13 +23,13 @@ mod writer;
 #[cfg(test)]
 mod tests;
 
-pub use query::DuplicateGroup;
+pub use query::{CrossSourceGroup, DuplicateGroup, PREFERRED_ALGOS, SourcedRow};
 pub use writer::{ScanSummary, ScanWriter};
 
 /// `PRAGMA application_id` of a wupdedup index: ASCII "wupd".
 pub const APPLICATION_ID: i32 = 0x7775_7064;
 /// `PRAGMA user_version`; bump on any change to `schema.sql`.
-pub const SCHEMA_VERSION: i32 = 1;
+pub const SCHEMA_VERSION: i32 = 2;
 
 const SCHEMA: &str = include_str!("schema.sql");
 
@@ -53,6 +53,10 @@ pub struct FileRow {
     pub dev: Option<u64>,
     pub inode: Option<u64>,
     pub mime: Option<String>,
+    /// Provider object id (remote sources that have one).
+    pub object_id: Option<String>,
+    /// Where the copy came from: `live`, `takeout:<date>`, `exporter:<tool>`.
+    pub provenance: Option<String>,
     /// `(algo, lowercase hex digest)` pairs, at most one per algo.
     pub hashes: Vec<(String, String)>,
 }
@@ -233,6 +237,38 @@ impl DB {
         })
     }
 
+    /// Handle for the source called `name`, which a [`Source`] of `kind`
+    /// scans: created with that kind if missing; an existing source of
+    /// another kind is refused, so a remote listing never lands in a bucket
+    /// whose rows are acted on as local paths.
+    ///
+    /// [`Source`]: crate::storage::Source
+    pub fn source_bucket(&self, name: &str, kind: &str) -> Result<Bucket> {
+        if self.mode != Mode::ReadWrite {
+            bail!("index is open read-only");
+        }
+        {
+            let conn = lock(&self.conn)?;
+            conn.execute(
+                "INSERT INTO sources (name, kind) VALUES (?1, ?2) \
+                 ON CONFLICT (name) DO UPDATE SET kind = coalesce(kind, excluded.kind)",
+                [name, kind],
+            )?;
+            let stored: Option<String> =
+                conn.query_row("SELECT kind FROM sources WHERE name = ?1", [name], |r| {
+                    r.get(0)
+                })?;
+            if stored.as_deref() != Some(kind) {
+                bail!(
+                    "Source '{name}' in the index is of kind '{}', not '{kind}': \
+                     use another source name or a separate --db-file",
+                    stored.unwrap_or_default()
+                );
+            }
+        }
+        self.bucket(name)
+    }
+
     /// Handle for the source called `name`. Read-write: created if missing.
     /// Read-only: a missing source yields an empty bucket.
     pub fn bucket(&self, name: &str) -> Result<Bucket> {
@@ -281,43 +317,55 @@ pub struct Bucket {
     source_id: Option<i64>,
 }
 
-const FILE_COLUMNS: &str = "f.id, f.path, f.size, f.mtime_ns, f.dev, f.inode, f.mime";
+const FILE_COLUMNS: &str =
+    "f.id, f.path, f.size, f.mtime_ns, f.dev, f.inode, f.mime, f.object_id, f.provenance";
+
+/// A `FileRow` (without hashes) and its id from a row selected with
+/// [`FILE_COLUMNS`] starting at column `at`.
+fn file_row_at(r: &rusqlite::Row<'_>, at: usize) -> rusqlite::Result<(i64, FileRow)> {
+    Ok((
+        r.get::<_, i64>(at)?,
+        FileRow {
+            path: r.get(at + 1)?,
+            size: r.get::<_, i64>(at + 2)? as u64,
+            mtime_ns: r.get(at + 3)?,
+            dev: r.get::<_, Option<i64>>(at + 4)?.map(|v| v as u64),
+            inode: r.get::<_, Option<i64>>(at + 5)?.map(|v| v as u64),
+            mime: r.get(at + 6)?,
+            object_id: r.get(at + 7)?,
+            provenance: r.get(at + 8)?,
+            hashes: Vec::new(),
+        },
+    ))
+}
+
+/// Fill in the hashes of rows loaded by id.
+fn attach_hashes(conn: &Connection, row: &mut FileRow, id: i64) -> Result<()> {
+    let mut hstmt =
+        conn.prepare_cached("SELECT algo, value FROM hashes WHERE file_id = ?1 ORDER BY algo")?;
+    let hashes = hstmt
+        .query_map([id], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, Vec<u8>>(1)?))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for (algo, value) in hashes {
+        let value =
+            String::from_utf8(value).map_err(|_| anyhow!("non-text digest for {algo} in index"))?;
+        row.hashes.push((algo, value));
+    }
+    Ok(())
+}
 
 /// Rows of `files f` matching `filter` (SQL after WHERE), with their hashes.
 fn load_rows(conn: &Connection, filter: &str, args: impl rusqlite::Params) -> Result<Vec<FileRow>> {
     let sql = format!("SELECT {FILE_COLUMNS} FROM files f WHERE {filter} ORDER BY f.path");
     let mut stmt = conn.prepare_cached(&sql)?;
     let rows = stmt
-        .query_map(args, |r| {
-            Ok((
-                r.get::<_, i64>(0)?,
-                FileRow {
-                    path: r.get(1)?,
-                    size: r.get::<_, i64>(2)? as u64,
-                    mtime_ns: r.get(3)?,
-                    dev: r.get::<_, Option<i64>>(4)?.map(|v| v as u64),
-                    inode: r.get::<_, Option<i64>>(5)?.map(|v| v as u64),
-                    mime: r.get(6)?,
-                    hashes: Vec::new(),
-                },
-            ))
-        })?
+        .query_map(args, |r| file_row_at(r, 0))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
-
-    let mut hstmt =
-        conn.prepare_cached("SELECT algo, value FROM hashes WHERE file_id = ?1 ORDER BY algo")?;
     let mut out = Vec::with_capacity(rows.len());
     for (id, mut row) in rows {
-        let hashes = hstmt
-            .query_map([id], |r| {
-                Ok((r.get::<_, String>(0)?, r.get::<_, Vec<u8>>(1)?))
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        for (algo, value) in hashes {
-            let value = String::from_utf8(value)
-                .map_err(|_| anyhow!("non-text digest for {algo} in index"))?;
-            row.hashes.push((algo, value));
-        }
+        attach_hashes(conn, &mut row, id)?;
         out.push(row);
     }
     Ok(out)
@@ -329,11 +377,13 @@ fn upsert_file(conn: &Connection, source_id: i64, seen_scan: i64, row: &FileRow)
     let size = i64::try_from(row.size).context("file size exceeds the index range")?;
     let file_id: i64 = conn
         .prepare_cached(
-            "INSERT INTO files (source_id, path, size, mtime_ns, dev, inode, mime, seen_scan) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8) \
+            "INSERT INTO files (source_id, path, size, mtime_ns, dev, inode, mime, \
+               object_id, provenance, seen_scan) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10) \
              ON CONFLICT (source_id, path) DO UPDATE SET \
                size = excluded.size, mtime_ns = excluded.mtime_ns, dev = excluded.dev, \
-               inode = excluded.inode, mime = excluded.mime, seen_scan = excluded.seen_scan \
+               inode = excluded.inode, mime = excluded.mime, object_id = excluded.object_id, \
+               provenance = excluded.provenance, seen_scan = excluded.seen_scan \
              RETURNING id",
         )?
         .query_row(
@@ -345,6 +395,8 @@ fn upsert_file(conn: &Connection, source_id: i64, seen_scan: i64, row: &FileRow)
                 row.dev.map(|v| v as i64),
                 row.inode.map(|v| v as i64),
                 row.mime,
+                row.object_id,
+                row.provenance,
                 seen_scan
             ],
             |r| r.get(0),
@@ -364,6 +416,20 @@ fn upsert_file(conn: &Connection, source_id: i64, seen_scan: i64, row: &FileRow)
 impl Bucket {
     pub fn name(&self) -> &str {
         &self.name
+    }
+
+    /// The source kind recorded by the last scan (None: never scanned, or
+    /// missing from a read-only index).
+    pub fn kind(&self) -> Result<Option<String>> {
+        let conn = lock(&self.conn)?;
+        Ok(conn
+            .query_row(
+                "SELECT kind FROM sources WHERE id = ?1",
+                [self.source_id],
+                |r| r.get(0),
+            )
+            .optional()?
+            .flatten())
     }
 
     fn require_source(&self) -> Result<i64> {

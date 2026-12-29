@@ -6,10 +6,9 @@ use proptest::prelude::*;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use tempfile::tempdir;
-use wupdedup::config::LocalConfig;
 use wupdedup::db::{DB, FileRow};
-use wupdedup::storage::StorageStrategyContext;
-use wupdedup::storage::local::LocalStrategy;
+use wupdedup::storage::local::LocalSource;
+use wupdedup::storage::scan_source;
 
 /// Cases per index property. Each case is cheap (in-memory SQLite), but the
 /// default 256 adds seconds for little extra coverage.
@@ -158,12 +157,9 @@ proptest! {
 /// stored rows of each.
 async fn scan_rows(root: &std::path::Path) -> Vec<FileRow> {
     let db = DB::open_in_memory().unwrap();
-    let strategy = Arc::new(LocalStrategy::new(LocalConfig {
-        root_path: root.to_path_buf(),
-    }));
-    let mut context = StorageStrategyContext::new(strategy, "test".to_string());
-    context.set_bucket(db.bucket("test").unwrap());
-    context.scan_tree().await.unwrap();
+    scan_source(&LocalSource::new("test", root).unwrap(), &db)
+        .await
+        .unwrap();
 
     let mut rows = db.bucket("test").unwrap().all().unwrap();
     rows.sort_by(|a, b| a.path.cmp(&b.path));

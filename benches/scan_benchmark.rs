@@ -1,27 +1,20 @@
-//! End-to-end scan timing: walk + hash + index through `LocalStrategy`
+//! End-to-end scan timing: walk + hash + index through `LocalSource`
 //! into an in-memory index. These replace the wall-clock assertions that
 //! used to live in the integration tests.
 
 use criterion::{Criterion, Throughput, criterion_group, criterion_main};
 use std::path::Path;
-use std::sync::Arc;
 use std::time::Duration;
 use tempfile::TempDir;
-use wupdedup::config::LocalConfig;
 use wupdedup::db::DB;
-use wupdedup::storage::StorageStrategyContext;
-use wupdedup::storage::local::LocalStrategy;
+use wupdedup::storage::local::LocalSource;
+use wupdedup::storage::scan_source;
 
 fn scan(rt: &tokio::runtime::Runtime, root: &Path) -> usize {
     rt.block_on(async {
         let db = DB::open_in_memory().unwrap();
-        let strategy = Arc::new(LocalStrategy::new(LocalConfig {
-            root_path: root.to_path_buf(),
-        }));
-        let mut context = StorageStrategyContext::new(strategy, "bench".to_string());
-        context.set_bucket(db.bucket("bench").unwrap());
-        context.scan_tree().await.unwrap();
-        context.file_count
+        let source = LocalSource::new("bench", root).unwrap();
+        scan_source(&source, &db).await.unwrap().entries
     })
 }
 

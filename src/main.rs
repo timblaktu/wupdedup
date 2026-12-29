@@ -135,7 +135,7 @@ async fn main() -> Result<()> {
             }
         }
     } else {
-        // Default behavior: run scan with configured storage strategies
+        // Default behavior: scan the configured sources
         run_scan(&config).await?;
     }
 
@@ -150,23 +150,17 @@ async fn run_scan(config: &config::Config) -> Result<()> {
     let mut profiler = profiler::Profiler::new(config.profile.clone());
     profiler.start()?;
 
-    // Load storage strategy contexts
-    let mut contexts = storage::load_storage_strategy_contexts(config)?;
-
-    // Initialize database
+    let sources = storage::load_sources(config)?;
     let db = db::DB::init(&config.db_file)?;
 
-    // Set up buckets for each context and run scans
-    for context in &mut contexts {
-        let bucket = db.bucket(&context.name)?;
-        context.set_bucket(bucket);
-
-        info!("Scanning {} storage", context.name);
-        context.scan_tree().await?;
-
+    // Each source only lists; the scan loop writes its entries to the index.
+    for source in &sources {
+        let report = storage::scan_source(source.as_ref(), &db).await?;
         info!(
-            "Scan complete for {}: {} files, {} nodes total",
-            context.name, context.file_count, context.node_count
+            "Scan complete for {}: {} files indexed, {} stale entries removed",
+            source.name(),
+            report.entries,
+            report.pruned
         );
     }
 
@@ -235,6 +229,19 @@ async fn run_dedupe(
         println!("\nNo duplicate files found.");
     }
 
+    // Copies of one file in different sources, matched by size + MD5 (the
+    // digest cloud providers list). Report only: never acted on.
+    let cross = db.cross_source_groups()?;
+    if !cross.is_empty() {
+        println!("\n=== Same file in several sources (size + MD5, report only) ===");
+        for group in &cross {
+            println!("\nMD5: {} ({} bytes)", group.md5, group.size);
+            for file in &group.files {
+                println!("  [{}] {}", file.source, file.row.key());
+            }
+        }
+    }
+
     println!("\n=== Summary ===");
     println!("Total duplicate groups: {}", total_duplicate_groups);
     println!("Total duplicate files:  {}", total_duplicate_files);
@@ -280,6 +287,16 @@ async fn run_dedupe(
             // Process duplicates from each bucket
             for bucket_name in &bucket_names {
                 let bucket = db.bucket(bucket_name)?;
+                // Only local trees are acted on: other sources' keys are not
+                // local paths, even when they carry a BLAKE3 digest.
+                let kind = bucket.kind()?;
+                if kind.as_deref() != Some("local") {
+                    debug!(
+                        "Not acting on source '{}' (kind {:?}): not a local tree",
+                        bucket_name, kind
+                    );
+                    continue;
+                }
 
                 for group in bucket.duplicate_groups()? {
                     let hash = &group.hash;

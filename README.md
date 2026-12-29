@@ -6,8 +6,8 @@ Status: early. Local filesystem scanning and deduplication work, and every actio
 
 ## What it does
 
-- `scan` walks a directory tree, hashes every regular file with BLAKE3 (in parallel) and records path, size, mtime, MIME type and hash in a SQLite index file.
-- `dedupe` reports groups of files with the same size and hash within one source, and can delete, move, archive or symlink the extra copies.
+- `scan` walks a directory tree, hashes every regular file with BLAKE3, MD5 and SHA-1 in one read (files in parallel) and records path, size, mtime, MIME type and the digests in a SQLite index file.
+- `dedupe` reports groups of files with the same size and hash within one source, and can delete, move, archive or symlink the extra copies (local sources only). It also reports files found in several sources with the same size and MD5 (report only).
 - `stats` prints how many files each source has in the index.
 
 Symlinks, sockets, FIFOs and device files are not indexed. Scan roots are canonicalized, so the same tree reached through a relative path, an absolute path or a symlink gets the same keys. A root that overlaps a root already indexed in the same source is refused. Rescanning a root removes index entries for files that are gone.
@@ -100,7 +100,7 @@ root_path = "/path/to/photos"
 
 ## Limitations
 
-- Exact duplicates only (same BLAKE3 hash and size), and only within one source (`local` or `smugmug`).
+- Exact duplicates only (same size and hash: BLAKE3 for local files). Actions apply within one local source; matches across sources are reported, never acted on.
 - The scan collects the directory listing in memory before hashing, and re-hashes every file on each rescan.
 - No undo journal for applied actions.
 
@@ -108,7 +108,6 @@ root_path = "/path/to/photos"
 
 Planned, not implemented:
 
-- A source abstraction with several digests per file (MD5 alongside BLAKE3), so local files can be matched against cloud copies by `(size, md5)`.
 - Cloud and remote sources through rclone (including SmugMug), and archives (zip/tar) as sources.
 - A plan/apply workflow: write the intended actions to a reviewable plan, then apply it.
 - Near-duplicate detection for photos (perceptual hashing). The unused `image`/`image_hasher` dependencies were removed until this is designed.

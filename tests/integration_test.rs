@@ -4,24 +4,26 @@ use anyhow::Result;
 use common::assertions::*;
 use common::*;
 use std::fs;
-use std::sync::Arc;
-use wupdedup::storage::StorageStrategyContext;
-use wupdedup::storage::local::LocalStrategy;
+use wupdedup::db::DB;
+use wupdedup::storage::local::LocalSource;
+use wupdedup::storage::{ScanReport, scan_source};
+
+/// Scan the fixture's root into its bucket "test".
+async fn scan_fixture(fixture: &TestFixture) -> Result<ScanReport> {
+    scan_into(fixture.db.as_ref().unwrap(), "test", &fixture.root_path).await
+}
+
+async fn scan_into(db: &DB, bucket: &str, root: &std::path::Path) -> Result<ScanReport> {
+    scan_source(&LocalSource::new(bucket, root)?, db).await
+}
 
 #[tokio::test]
 async fn test_scan_empty_directory() -> Result<()> {
     let fixture = TestFixture::new()?.with_db()?;
 
-    let strategy = Arc::new(LocalStrategy::new(fixture.get_config().local.unwrap()));
-    let mut context = StorageStrategyContext::new(strategy, "test".to_string());
+    let report = scan_fixture(&fixture).await?;
 
-    let bucket = fixture.db.as_ref().unwrap().bucket("test")?;
-    context.set_bucket(bucket);
-
-    context.scan_tree().await?;
-
-    assert_eq!(context.file_count, 0);
-    assert_eq!(context.node_count, 0);
+    assert_eq!(report.entries, 0);
     assert_eq!(fixture.count_db_files()?, 0);
 
     Ok(())
@@ -32,15 +34,9 @@ async fn test_scan_standard_layout() -> Result<()> {
     let fixture = TestFixture::new()?.with_db()?;
     fixture.create_standard_layout()?;
 
-    let strategy = Arc::new(LocalStrategy::new(fixture.get_config().local.unwrap()));
-    let mut context = StorageStrategyContext::new(strategy, "test".to_string());
+    let report = scan_fixture(&fixture).await?;
 
-    let bucket = fixture.db.as_ref().unwrap().bucket("test")?;
-    context.set_bucket(bucket);
-
-    context.scan_tree().await?;
-
-    assert_eq!(context.file_count, 7); // 7 files in standard layout
+    assert_eq!(report.entries, 7); // 7 files in standard layout
     assert_eq!(fixture.count_db_files()?, 7);
 
     // Verify specific files are in database
@@ -55,15 +51,9 @@ async fn test_scan_with_duplicates() -> Result<()> {
     let fixture = TestFixture::new()?.with_db()?;
     fixture.create_duplicates()?;
 
-    let strategy = Arc::new(LocalStrategy::new(fixture.get_config().local.unwrap()));
-    let mut context = StorageStrategyContext::new(strategy, "test".to_string());
+    let report = scan_fixture(&fixture).await?;
 
-    let bucket = fixture.db.as_ref().unwrap().bucket("test")?;
-    context.set_bucket(bucket);
-
-    context.scan_tree().await?;
-
-    assert_eq!(context.file_count, 4); // 3 duplicates + 1 unique
+    assert_eq!(report.entries, 4); // 3 duplicates + 1 unique
 
     // Verify duplicate files have same hash
     assert_files_have_same_hash(&fixture, "originals/file1.txt", "copies/file1_copy.txt")?;
@@ -79,15 +69,9 @@ async fn test_scan_many_files() -> Result<()> {
         .build()?
         .with_db()?;
 
-    let strategy = Arc::new(LocalStrategy::new(fixture.get_config().local.unwrap()));
-    let mut context = StorageStrategyContext::new(strategy, "test".to_string());
+    let report = scan_fixture(&fixture).await?;
 
-    let bucket = fixture.db.as_ref().unwrap().bucket("test")?;
-    context.set_bucket(bucket);
-
-    context.scan_tree().await?;
-
-    assert_eq!(context.file_count, 1000);
+    assert_eq!(report.entries, 1000);
 
     Ok(())
 }
@@ -97,15 +81,9 @@ async fn test_scan_large_file() -> Result<()> {
     let fixture = TestFixture::new()?.with_db()?;
     fixture.create_large_file("large.bin", 100)?; // 100MB file
 
-    let strategy = Arc::new(LocalStrategy::new(fixture.get_config().local.unwrap()));
-    let mut context = StorageStrategyContext::new(strategy, "test".to_string());
+    let report = scan_fixture(&fixture).await?;
 
-    let bucket = fixture.db.as_ref().unwrap().bucket("test")?;
-    context.set_bucket(bucket);
-
-    context.scan_tree().await?;
-
-    assert_eq!(context.file_count, 1);
+    assert_eq!(report.entries, 1);
     assert!(fixture.verify_in_db("large.bin")?);
 
     Ok(())
@@ -119,15 +97,9 @@ async fn test_scan_deeply_nested() -> Result<()> {
     let deep_path = "level1/level2/level3/level4/level5/level6/level7/level8/deep.txt";
     fixture.create_file(deep_path, b"deep content")?;
 
-    let strategy = Arc::new(LocalStrategy::new(fixture.get_config().local.unwrap()));
-    let mut context = StorageStrategyContext::new(strategy, "test".to_string());
+    let report = scan_fixture(&fixture).await?;
 
-    let bucket = fixture.db.as_ref().unwrap().bucket("test")?;
-    context.set_bucket(bucket);
-
-    context.scan_tree().await?;
-
-    assert_eq!(context.file_count, 1);
+    assert_eq!(report.entries, 1);
     assert!(fixture.verify_in_db(deep_path)?);
 
     Ok(())
@@ -151,15 +123,9 @@ async fn test_scan_special_characters_in_names() -> Result<()> {
         fixture.create_file(filename, b"content")?;
     }
 
-    let strategy = Arc::new(LocalStrategy::new(fixture.get_config().local.unwrap()));
-    let mut context = StorageStrategyContext::new(strategy, "test".to_string());
+    let report = scan_fixture(&fixture).await?;
 
-    let bucket = fixture.db.as_ref().unwrap().bucket("test")?;
-    context.set_bucket(bucket);
-
-    context.scan_tree().await?;
-
-    assert_eq!(context.file_count, special_files.len());
+    assert_eq!(report.entries, special_files.len());
 
     for filename in special_files {
         assert!(fixture.verify_in_db(filename)?);
@@ -200,18 +166,8 @@ async fn test_scan_persistence_across_sessions() -> Result<()> {
     // First scan
     {
         let db = wupdedup::db::DB::init(db_path.to_str().unwrap())?;
-        let bucket = db.bucket("test")?;
-
-        let config = wupdedup::config::LocalConfig {
-            root_path: root_path.clone(),
-        };
-
-        let strategy = Arc::new(LocalStrategy::new(config));
-        let mut context = StorageStrategyContext::new(strategy, "test".to_string());
-        context.set_bucket(bucket);
-
-        context.scan_tree().await?;
-        assert_eq!(context.file_count, 7);
+        let report = scan_into(&db, "test", &root_path).await?;
+        assert_eq!(report.entries, 7);
 
         // Explicitly close database
         db.close()?;
@@ -243,25 +199,15 @@ async fn test_concurrent_scans_different_buckets() -> Result<()> {
 
     let db = fixture.db.as_ref().unwrap();
 
-    // Create two separate contexts with different buckets
-    let strategy1 = Arc::new(LocalStrategy::new(fixture.get_config().local.unwrap()));
-    let strategy2 = Arc::new(LocalStrategy::new(fixture.get_config().local.unwrap()));
-
-    let mut context1 = StorageStrategyContext::new(strategy1, "bucket1".to_string());
-    let mut context2 = StorageStrategyContext::new(strategy2, "bucket2".to_string());
-
-    context1.set_bucket(db.bucket("bucket1")?);
-    context2.set_bucket(db.bucket("bucket2")?);
-
-    // Run scans concurrently
-    let (result1, result2) = tokio::join!(context1.scan_tree(), context2.scan_tree());
-
-    result1?;
-    result2?;
+    // Two sources over the same tree, in different buckets, concurrently
+    let (result1, result2) = tokio::join!(
+        scan_into(db, "bucket1", &fixture.root_path),
+        scan_into(db, "bucket2", &fixture.root_path)
+    );
 
     // Both should have scanned the same files
-    assert_eq!(context1.file_count, 7);
-    assert_eq!(context2.file_count, 7);
+    assert_eq!(result1?.entries, 7);
+    assert_eq!(result2?.entries, 7);
 
     // Verify both buckets have the data
     assert_eq!(db.bucket("bucket1")?.count()?, 7);
@@ -283,16 +229,10 @@ async fn test_scan_handles_io_errors_gracefully() -> Result<()> {
     // Note: In a real scenario, we'd simulate IO errors better
     // For now, we just verify the scan continues despite potential issues
 
-    let strategy = Arc::new(LocalStrategy::new(fixture.get_config().local.unwrap()));
-    let mut context = StorageStrategyContext::new(strategy, "test".to_string());
-
-    let bucket = fixture.db.as_ref().unwrap().bucket("test")?;
-    context.set_bucket(bucket);
-
-    context.scan_tree().await?;
+    let report = scan_fixture(&fixture).await?;
 
     // Should have processed files successfully
-    assert!(context.file_count > 0);
+    assert!(report.entries > 0);
 
     Ok(())
 }
@@ -312,17 +252,11 @@ async fn test_scan_with_permission_denied_files() -> Result<()> {
     // Create normal files
     fixture.create_files(&[("normal1.txt", b"content1"), ("normal2.txt", b"content2")])?;
 
-    let strategy = Arc::new(LocalStrategy::new(fixture.get_config().local.unwrap()));
-    let mut context = StorageStrategyContext::new(strategy, "test".to_string());
-
-    let bucket = fixture.db.as_ref().unwrap().bucket("test")?;
-    context.set_bucket(bucket);
-
     // Should complete even with permission denied files
-    context.scan_tree().await?;
+    let report = scan_fixture(&fixture).await?;
 
     // Should have processed the accessible files
-    assert!(context.file_count >= 2);
+    assert!(report.entries >= 2);
 
     // Restore permissions for cleanup
     let mut perms = fs::metadata(&restricted_file)?.permissions();
@@ -352,18 +286,12 @@ async fn test_scan_with_symlinks() -> Result<()> {
     let dir_link_path = fixture.root_path.join("link_to_dir");
     fs::symlink(&dir_path, &dir_link_path)?;
 
-    let strategy = Arc::new(LocalStrategy::new(fixture.get_config().local.unwrap()));
-    let mut context = StorageStrategyContext::new(strategy, "test".to_string());
-
-    let bucket = fixture.db.as_ref().unwrap().bucket("test")?;
-    context.set_bucket(bucket);
-
-    context.scan_tree().await?;
+    let report = scan_fixture(&fixture).await?;
 
     // Only the two regular files are indexed; the file symlink and the
     // directory symlink are skipped (lstat type), and the walk does not
     // descend into the linked directory.
-    assert_eq!(context.file_count, 2);
+    assert_eq!(report.entries, 2);
     assert!(fixture.verify_in_db("original.txt")?);
     assert!(fixture.verify_in_db("dir/nested.txt")?);
     assert!(!fixture.verify_in_db("link_to_original.txt")?);
@@ -382,12 +310,7 @@ async fn test_scan_refuses_overlapping_roots_in_same_bucket() -> Result<()> {
 
     let scan = |root: std::path::PathBuf| {
         let db = fixture.db.as_ref().unwrap();
-        let strategy = Arc::new(LocalStrategy::new(wupdedup::config::LocalConfig {
-            root_path: root,
-        }));
-        let mut context = StorageStrategyContext::new(strategy, "test".to_string());
-        context.set_bucket(db.bucket("test").unwrap());
-        async move { context.scan_tree().await }
+        async move { scan_into(db, "test", &root).await }
     };
 
     scan(fixture.root_path.clone()).await?;
@@ -421,15 +344,9 @@ async fn test_scan_with_zero_byte_files() -> Result<()> {
     // Create normal files
     fixture.create_file("normal.txt", b"content")?;
 
-    let strategy = Arc::new(LocalStrategy::new(fixture.get_config().local.unwrap()));
-    let mut context = StorageStrategyContext::new(strategy, "test".to_string());
+    let report = scan_fixture(&fixture).await?;
 
-    let bucket = fixture.db.as_ref().unwrap().bucket("test")?;
-    context.set_bucket(bucket);
-
-    context.scan_tree().await?;
-
-    assert_eq!(context.file_count, 4);
+    assert_eq!(report.entries, 4);
 
     // All files should be in the database, including empty ones
     assert!(fixture.verify_in_db("empty1.txt")?);
@@ -445,21 +362,11 @@ async fn test_rescan_idempotency() -> Result<()> {
     let fixture = TestFixture::new()?.with_db()?;
     fixture.create_standard_layout()?;
 
-    let strategy = Arc::new(LocalStrategy::new(fixture.get_config().local.unwrap()));
-
     // First scan
-    let mut context1 = StorageStrategyContext::new(strategy.clone(), "test".to_string());
-    let bucket1 = fixture.db.as_ref().unwrap().bucket("test")?;
-    context1.set_bucket(bucket1);
-    context1.scan_tree().await?;
-    let first_count = context1.file_count;
+    let first_count = scan_fixture(&fixture).await?.entries;
 
     // Second scan - should be idempotent
-    let mut context2 = StorageStrategyContext::new(strategy, "test".to_string());
-    let bucket2 = fixture.db.as_ref().unwrap().bucket("test")?;
-    context2.set_bucket(bucket2);
-    context2.scan_tree().await?;
-    let second_count = context2.file_count;
+    let second_count = scan_fixture(&fixture).await?.entries;
 
     assert_eq!(first_count, second_count);
     assert_eq!(fixture.db.as_ref().unwrap().bucket("test")?.count()?, 7); // Should not duplicate entries

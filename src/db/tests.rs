@@ -452,3 +452,141 @@ fn test_index_queries_on_1000_rows() {
     let duplicates = bucket.find_duplicates().unwrap();
     assert_eq!(duplicates.len(), 100);
 }
+
+#[test]
+fn test_multi_hash_files_form_one_group_by_preferred_algo() {
+    let db = mem();
+    let b = db.bucket("local").unwrap();
+    for p in ["/a", "/b"] {
+        b.put(
+            &FileRow::new(p, 3)
+                .with_hash("blake3", "b3")
+                .with_hash("md5", "m5")
+                .with_hash("sha1", "s1"),
+        )
+        .unwrap();
+    }
+    let groups = b.duplicate_groups().unwrap();
+    assert_eq!(groups.len(), 1, "{groups:?}");
+    assert_eq!(groups[0].algo, "blake3");
+    assert_eq!(keys(&groups[0].files), vec!["/a", "/b"]);
+}
+
+#[test]
+fn test_files_without_blake3_group_by_next_preferred_algo() {
+    let db = mem();
+    let b = db.bucket("remote").unwrap();
+    b.put(&FileRow::new("x/1", 5).with_hash("md5", "m"))
+        .unwrap();
+    b.put(&FileRow::new("x/2", 5).with_hash("md5", "m"))
+        .unwrap();
+    // Same MD5, but this file is grouped by its BLAKE3 only: MD5 alone never
+    // joins it to the others.
+    b.put(
+        &FileRow::new("x/3", 5)
+            .with_hash("blake3", "b")
+            .with_hash("md5", "m"),
+    )
+    .unwrap();
+    let groups = b.duplicate_groups().unwrap();
+    assert_eq!(groups.len(), 1, "{groups:?}");
+    assert_eq!(groups[0].algo, "md5");
+    assert_eq!(keys(&groups[0].files), vec!["x/1", "x/2"]);
+}
+
+#[test]
+fn test_cross_source_groups_match_size_and_md5() {
+    let db = mem();
+    let local = db.bucket("local").unwrap();
+    let cloud = db.bucket("cloud").unwrap();
+    local
+        .put(
+            &FileRow::new("/p/a.jpg", 10)
+                .with_hash("blake3", "b")
+                .with_hash("md5", "m"),
+        )
+        .unwrap();
+    cloud
+        .put(&FileRow::new("album/a.jpg", 10).with_hash("md5", "m"))
+        .unwrap();
+    // Same MD5, other size: not a match.
+    cloud
+        .put(&FileRow::new("album/b.jpg", 11).with_hash("md5", "m"))
+        .unwrap();
+    // Two copies within one source only: not a cross-source group.
+    local
+        .put(&FileRow::new("/p/c", 1).with_hash("md5", "c"))
+        .unwrap();
+    local
+        .put(&FileRow::new("/p/d", 1).with_hash("md5", "c"))
+        .unwrap();
+
+    let groups = db.cross_source_groups().unwrap();
+    assert_eq!(groups.len(), 1, "{groups:?}");
+    assert_eq!((groups[0].md5.as_str(), groups[0].size), ("m", 10));
+    let members: Vec<(&str, String)> = groups[0]
+        .files
+        .iter()
+        .map(|f| (f.source.as_str(), f.row.key()))
+        .collect();
+    assert_eq!(
+        members,
+        vec![
+            ("cloud", "album/a.jpg".to_string()),
+            ("local", "/p/a.jpg".to_string())
+        ]
+    );
+    // Per-bucket groups never mix sources.
+    assert!(cloud.duplicate_groups().unwrap().is_empty());
+}
+
+#[test]
+fn test_source_bucket_records_and_enforces_kind() {
+    let db = mem();
+    let b = db.source_bucket("photos", "local").unwrap();
+    assert_eq!(b.kind().unwrap().as_deref(), Some("local"));
+    // Same kind again is fine.
+    db.source_bucket("photos", "local").unwrap();
+    let err = db.source_bucket("photos", "rclone").err().unwrap();
+    assert!(err.to_string().contains("kind 'local'"), "{err}");
+    // A source created by a plain bucket() call adopts the first scan's kind.
+    db.bucket("legacy").unwrap();
+    assert_eq!(db.bucket("legacy").unwrap().kind().unwrap(), None);
+    db.source_bucket("legacy", "smugmug").unwrap();
+    assert_eq!(
+        db.bucket("legacy").unwrap().kind().unwrap().as_deref(),
+        Some("smugmug")
+    );
+}
+
+#[test]
+fn test_object_id_and_provenance_round_trip() {
+    let db = mem();
+    let b = db.bucket("cloud").unwrap();
+    let mut r = FileRow::new("k", 1).with_hash("md5", "m");
+    r.object_id = Some("obj-1".into());
+    r.provenance = Some("takeout:2024-05-01".into());
+    b.put(&r).unwrap();
+    assert_eq!(b.get("k").unwrap().unwrap(), r);
+}
+
+#[test]
+fn test_aborted_scan_keeps_seen_rows_and_prunes_nothing() {
+    let db = mem();
+    let b = db.bucket("cloud").unwrap();
+    let mut w = b.begin_scan(None).unwrap();
+    w.put(row("old", 1, "o")).unwrap();
+    w.finish().unwrap();
+
+    let mut w = b.begin_scan(None).unwrap();
+    w.put(row("new", 1, "n")).unwrap();
+    let summary = w.abort().unwrap();
+    assert_eq!(
+        summary,
+        ScanSummary {
+            written: 1,
+            pruned: 0
+        }
+    );
+    assert_eq!(keys(&b.all().unwrap()), vec!["new", "old"]);
+}
