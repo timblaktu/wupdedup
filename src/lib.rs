@@ -7,4 +7,5 @@ pub mod logging;
 pub mod media;
 pub mod plan;
 pub mod profiler;
+pub mod similarity;
 pub mod storage;
