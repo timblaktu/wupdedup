@@ -873,3 +873,95 @@ fn test_old_index_format_says_delete_and_rescan() -> Result<()> {
     }
     Ok(())
 }
+
+/// db_file from config.toml is used when neither --db-file nor the
+/// environment set it (the old CLI default always won).
+#[test]
+fn test_config_file_db_file_is_used_without_cli_flag() -> Result<()> {
+    let temp_dir = TempDir::new()?;
+    let test_dir = temp_dir.path().join("test_files");
+    fs::create_dir_all(&test_dir)?;
+    fs::write(test_dir.join("a.txt"), "a")?;
+    fs::write(
+        temp_dir.path().join("config.toml"),
+        "db_file = \"from-config.db\"\n",
+    )?;
+
+    wupdedup(temp_dir.path())?
+        .arg("scan")
+        .arg("--local")
+        .arg(&test_dir)
+        .assert()
+        .success();
+
+    assert!(temp_dir.path().join("from-config.db").exists());
+    assert!(!temp_dir.path().join("wupdedup.db").exists());
+    Ok(())
+}
+
+/// Precedence: --db-file > WUPDEDUP_DB_FILE > config.toml.
+#[test]
+fn test_cli_flag_beats_env_beats_config_file() -> Result<()> {
+    let temp_dir = TempDir::new()?;
+    let test_dir = temp_dir.path().join("test_files");
+    fs::create_dir_all(&test_dir)?;
+    fs::write(test_dir.join("a.txt"), "a")?;
+    fs::write(
+        temp_dir.path().join("config.toml"),
+        "db_file = \"from-config.db\"\n",
+    )?;
+
+    wupdedup(temp_dir.path())?
+        .env("WUPDEDUP_DB_FILE", "from-env.db")
+        .arg("scan")
+        .arg("--local")
+        .arg(&test_dir)
+        .assert()
+        .success();
+    assert!(temp_dir.path().join("from-env.db").exists());
+    assert!(!temp_dir.path().join("from-config.db").exists());
+
+    wupdedup(temp_dir.path())?
+        .env("WUPDEDUP_DB_FILE", "from-env.db")
+        .arg("--db-file")
+        .arg("from-cli.db")
+        .arg("scan")
+        .arg("--local")
+        .arg(&test_dir)
+        .assert()
+        .success();
+    assert!(temp_dir.path().join("from-cli.db").exists());
+    assert!(!temp_dir.path().join("from-config.db").exists());
+    Ok(())
+}
+
+/// Nested keys are reachable from the environment with the `__`
+/// separator: WUPDEDUP_LOCAL__ROOT_PATH sets local.root_path.
+#[test]
+fn test_env_nested_key_sets_local_root() -> Result<()> {
+    let temp_dir = TempDir::new()?;
+    let test_dir = temp_dir.path().join("test_files");
+    fs::create_dir_all(&test_dir)?;
+    fs::write(test_dir.join("a.txt"), "a")?;
+    fs::write(test_dir.join("b.txt"), "b")?;
+    let db_file = temp_dir.path().join("test.db");
+
+    wupdedup(temp_dir.path())?
+        .env("WUPDEDUP_LOCAL__ROOT_PATH", &test_dir)
+        .arg("--db-file")
+        .arg(&db_file)
+        .arg("scan")
+        .assert()
+        .success();
+
+    wupdedup(temp_dir.path())?
+        .arg("--db-file")
+        .arg(&db_file)
+        .arg("--log-level")
+        .arg("info")
+        .arg("stats")
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("2 files indexed"));
+    Ok(())
+}

@@ -29,9 +29,10 @@ user_nickname = "test_user"
 # mock_mode = false
 # user_nickname = "your_smugmug_username"
 
-# You can also use environment variables:
-# WUPDEDUP_SMUGMUG_API_KEY=your_key
-# WUPDEDUP_SMUGMUG_API_SECRET=your_secret
-# WUPDEDUP_SMUGMUG_ACCESS_TOKEN=your_token
-# WUPDEDUP_SMUGMUG_ACCESS_TOKEN_SECRET=your_token_secret
-# WUPDEDUP_SMUGMUG_MOCK_MODE=true
+# You can also use environment variables (or a .env file). Nested keys use
+# a double underscore after the section name:
+# WUPDEDUP_SMUGMUG__API_KEY=your_key
+# WUPDEDUP_SMUGMUG__API_SECRET=your_secret
+# WUPDEDUP_SMUGMUG__ACCESS_TOKEN=your_token
+# WUPDEDUP_SMUGMUG__ACCESS_TOKEN_SECRET=your_token_secret
+# WUPDEDUP_SMUGMUG__MOCK_MODE=true
