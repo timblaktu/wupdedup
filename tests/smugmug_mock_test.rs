@@ -1,9 +1,9 @@
 use anyhow::Result;
-use std::sync::Arc;
 use tempfile::tempdir;
 use wupdedup::config::{Config, SmugMugConfig};
 use wupdedup::db::DB;
-use wupdedup::storage::load_storage_strategy_contexts;
+use wupdedup::storage::smugmug_mock::MockSmugMugSource;
+use wupdedup::storage::{load_sources, scan_source};
 
 #[tokio::test]
 async fn test_smugmug_mock_scan_integration() -> Result<()> {
@@ -26,25 +26,18 @@ async fn test_smugmug_mock_scan_integration() -> Result<()> {
         }),
     };
 
-    // Load storage strategy (should use mock)
-    let mut contexts = load_storage_strategy_contexts(&config)?;
-    assert_eq!(contexts.len(), 1);
-    assert_eq!(contexts[0].name, "smugmug");
-
-    // Initialize database
-    let db = DB::init(&config.db_file)?;
-    let bucket = db.bucket("smugmug_mock_test")?;
-    contexts[0].set_bucket(bucket);
+    // Load sources (should use the mock)
+    let sources = load_sources(&config)?;
+    assert_eq!(sources.len(), 1);
+    assert_eq!(sources[0].name(), "smugmug");
 
     // Run the mock scan
-    contexts[0].scan_tree().await?;
-
-    // Verify results
-    assert_eq!(contexts[0].node_count, 3); // 3 mock albums
-    assert_eq!(contexts[0].file_count, 16); // Total mock images
+    let db = DB::init(&config.db_file)?;
+    let report = scan_source(sources[0].as_ref(), &db).await?;
+    assert_eq!(report.entries, 16); // Total mock images
 
     // Verify data was stored
-    let bucket = db.bucket("smugmug_mock_test")?;
+    let bucket = db.bucket("smugmug")?;
     let count = bucket.count()?;
     assert_eq!(count, 16);
 
@@ -77,33 +70,16 @@ async fn test_smugmug_mock_produces_consistent_data() -> Result<()> {
     let temp_dir1 = tempdir()?;
     let temp_dir2 = tempdir()?;
 
-    // Run first scan
-    let strategy1 = Arc::new(wupdedup::storage::smugmug_mock::MockSmugMugStrategy::new(
-        config.clone(),
-    )?);
-    let mut context1 =
-        wupdedup::storage::StorageStrategyContext::new(strategy1, "mock1".to_string());
-
+    // Two scans into separate indexes
     let db1 = DB::init(temp_dir1.path().join("db1.db").to_str().unwrap())?;
-    let bucket1 = db1.bucket("test1")?;
-    context1.set_bucket(bucket1);
-    context1.scan_tree().await?;
-
-    // Run second scan
-    let strategy2 = Arc::new(wupdedup::storage::smugmug_mock::MockSmugMugStrategy::new(
-        config,
-    )?);
-    let mut context2 =
-        wupdedup::storage::StorageStrategyContext::new(strategy2, "mock2".to_string());
-
+    scan_source(&MockSmugMugSource::new(config.clone())?, &db1).await?;
     let db2 = DB::init(temp_dir2.path().join("db2.db").to_str().unwrap())?;
-    let bucket2 = db2.bucket("test2")?;
-    context2.set_bucket(bucket2);
-    context2.scan_tree().await?;
+    scan_source(&MockSmugMugSource::new(config)?, &db2).await?;
 
-    // Both should produce identical results
-    assert_eq!(context1.file_count, context2.file_count);
-    assert_eq!(context1.node_count, context2.node_count);
+    // Both should produce identical rows
+    let rows1 = db1.bucket("smugmug")?.all()?;
+    assert_eq!(rows1.len(), 16);
+    assert_eq!(rows1, db2.bucket("smugmug")?.all()?);
 
     Ok(())
 }

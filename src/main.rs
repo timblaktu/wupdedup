@@ -135,7 +135,7 @@ async fn main() -> Result<()> {
             }
         }
     } else {
-        // Default behavior: run scan with configured storage strategies
+        // Default behavior: scan the configured sources
         run_scan(&config).await?;
     }
 
@@ -150,23 +150,17 @@ async fn run_scan(config: &config::Config) -> Result<()> {
     let mut profiler = profiler::Profiler::new(config.profile.clone());
     profiler.start()?;
 
-    // Load storage strategy contexts
-    let mut contexts = storage::load_storage_strategy_contexts(config)?;
-
-    // Initialize database
+    let sources = storage::load_sources(config)?;
     let db = db::DB::init(&config.db_file)?;
 
-    // Set up buckets for each context and run scans
-    for context in &mut contexts {
-        let bucket = db.bucket(&context.name)?;
-        context.set_bucket(bucket);
-
-        info!("Scanning {} storage", context.name);
-        context.scan_tree().await?;
-
+    // Each source only lists; the scan loop writes its entries to the index.
+    for source in &sources {
+        let report = storage::scan_source(source.as_ref(), &db).await?;
         info!(
-            "Scan complete for {}: {} files, {} nodes total",
-            context.name, context.file_count, context.node_count
+            "Scan complete for {}: {} files indexed, {} stale entries removed",
+            source.name(),
+            report.entries,
+            report.pruned
         );
     }
 

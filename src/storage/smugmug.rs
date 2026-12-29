@@ -1,12 +1,19 @@
-use anyhow::{Context, Result};
+//! Raw SmugMug API v2 client behind the [`Source`] trait.
+//!
+//! Retired in plan 002 P6 in favour of rclone's SmugMug backend; kept
+//! working until then. OAuth 1.0a signing was never implemented, so real
+//! requests fail with an error (never with made-up data).
+
+use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
+use futures_util::StreamExt;
+use futures_util::stream;
 use reqwest::{Client, header};
 use serde::{Deserialize, Serialize};
 use tracing::{debug, info, warn};
 
 use crate::config::SmugMugConfig;
-use crate::db::FileRow;
-use crate::storage::{StorageStrategy, StorageStrategyContext};
+use crate::storage::{Caps, Entry, EntryStream, HashKind, Reader, Source};
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct AlbumImage {
@@ -46,13 +53,13 @@ pub struct ImagesResponse {
 
 const API_BASE: &str = "https://api.smugmug.com/api/v2";
 
-pub struct SmugMugStrategy {
+pub struct SmugMugSource {
     config: SmugMugConfig,
     client: Client,
     base_url: String,
 }
 
-impl SmugMugStrategy {
+impl SmugMugSource {
     pub fn new(config: SmugMugConfig) -> Result<Self> {
         let mut headers = header::HeaderMap::new();
         headers.insert(
@@ -118,88 +125,92 @@ impl SmugMugStrategy {
         let data: SmugMugResponse<ImagesResponse> = response.json().await?;
         Ok(data.response.images)
     }
-}
 
-#[async_trait]
-impl StorageStrategy for SmugMugStrategy {
-    async fn scan_tree(&self, context: &mut StorageStrategyContext) -> Result<()> {
+    /// Every image of every album, or the first error. All or nothing: a
+    /// partial SmugMug listing is never handed to the scan loop as complete.
+    async fn list_all(&self) -> Result<Vec<Entry>> {
         info!("Starting SmugMug scan");
-
-        // Authenticate with SmugMug
         let auth_token = self.authenticate().await?;
         debug!("SmugMug authentication completed");
 
-        // Fetch all albums. Errors are returned, never replaced by made-up
-        // data: fabricated entries in the real bucket create fake duplicates.
+        // Errors are returned, never replaced by made-up data: fabricated
+        // entries in the real bucket create fake duplicates.
         let albums = self
             .fetch_albums(&auth_token)
             .await
             .context("Failed to fetch SmugMug albums")?;
-
         info!("Found {} SmugMug albums", albums.len());
-        context.node_count = albums.len();
 
-        // One scan over the whole source: finishing it removes images that
-        // are no longer on SmugMug.
-        let mut writer = context
-            .bucket
-            .as_ref()
-            .map(|b| b.begin_scan(None))
-            .transpose()?;
-
-        // Process each album
-        let mut total_images = 0;
+        let mut entries = Vec::new();
         for album in &albums {
             debug!("Processing album: {} ({})", album.name, album.id);
-
             let images = self
                 .fetch_images(&auth_token, &album.id)
                 .await
                 .with_context(|| format!("Failed to fetch images for album {}", album.id))?;
-
             debug!("Found {} images in album {}", images.len(), album.name);
 
-            // Store image metadata in the database. An image without an MD5
-            // gets no digest: a shared placeholder would put all of them in
-            // one duplicate group.
-            if let Some(writer) = writer.as_mut() {
-                for image in &images {
-                    let key = format!("smugmug:{}:{}", album.id, image.id);
-                    let mut row = FileRow::new(key, image.size.unwrap_or(0));
-                    row.mime = Some("image/jpeg".to_string()); // Assume JPEG for now
-                    if let Some(md5) = &image.md5 {
-                        row = row.with_hash("md5", md5);
-                    }
-                    writer.put(row)?;
+            // An image without an MD5 gets no digest: a shared placeholder
+            // would put all of them in one duplicate group.
+            for image in images {
+                let key = format!("smugmug:{}:{}", album.id, image.id);
+                let mut entry = Entry::new(SOURCE_NAME, key, image.size.unwrap_or(0));
+                entry.id = Some(image.id);
+                entry.mime = Some("image/jpeg".to_string()); // Assume JPEG for now
+                if let Some(md5) = image.md5 {
+                    entry.hashes.insert(HashKind::Md5, md5);
                 }
+                entries.push(entry);
             }
-
-            total_images += images.len();
         }
-
-        if let Some(writer) = writer {
-            writer.finish()?;
-        }
-
-        context.file_count = total_images;
         info!(
-            "SmugMug scan complete: {} albums, {} images",
+            "SmugMug listing complete: {} albums, {} images",
             albums.len(),
-            total_images
+            entries.len()
         );
+        Ok(entries)
+    }
+}
 
-        Ok(())
+/// Bucket name of the SmugMug source.
+pub const SOURCE_NAME: &str = "smugmug";
+
+#[async_trait]
+impl Source for SmugMugSource {
+    fn name(&self) -> &str {
+        SOURCE_NAME
     }
 
-    fn name(&self) -> &str {
+    fn kind(&self) -> &'static str {
         "smugmug"
+    }
+
+    fn caps(&self) -> Caps {
+        Caps {
+            hashes: vec![HashKind::Md5],
+            ..Caps::default()
+        }
+    }
+
+    fn list(&self) -> EntryStream<'_> {
+        stream::once(self.list_all())
+            .flat_map(|result| match result {
+                Ok(entries) => stream::iter(entries.into_iter().map(Ok)).boxed(),
+                Err(e) => stream::iter([Err(e)]).boxed(),
+            })
+            .boxed()
+    }
+
+    async fn open(&self, _path: &[u8]) -> Result<Reader> {
+        bail!("the raw SmugMug client cannot download files")
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Arc;
+    use crate::db::DB;
+    use crate::storage::scan_source;
 
     fn create_test_config() -> SmugMugConfig {
         SmugMugConfig {
@@ -215,7 +226,7 @@ mod tests {
     #[test]
     fn test_smugmug_strategy_creation() {
         let config = create_test_config();
-        let strategy = SmugMugStrategy::new(config.clone()).unwrap();
+        let strategy = SmugMugSource::new(config.clone()).unwrap();
 
         assert_eq!(strategy.name(), "smugmug");
         // Config no longer has URL field - SmugMug uses fixed API endpoint
@@ -242,8 +253,8 @@ mod tests {
         format!("http://{addr}/api/v2")
     }
 
-    fn local_strategy(base_url: String) -> SmugMugStrategy {
-        SmugMugStrategy {
+    fn local_strategy(base_url: String) -> SmugMugSource {
+        SmugMugSource {
             config: create_test_config(),
             client: Client::builder().no_proxy().build().unwrap(),
             base_url,
@@ -252,21 +263,13 @@ mod tests {
 
     #[tokio::test]
     async fn test_smugmug_scan_error_is_returned_not_mocked() {
-        use crate::db::DB;
-        use tempfile::tempdir;
+        let db = DB::open_in_memory().unwrap();
+        let source = local_strategy(local_server("401 Unauthorized"));
 
-        let temp_dir = tempdir().unwrap();
-        let db = DB::init(temp_dir.path().join("test.db").to_str().unwrap()).unwrap();
-
-        let strategy = Arc::new(local_strategy(local_server("401 Unauthorized")));
-        let mut context = StorageStrategyContext::new(strategy, "smugmug".to_string());
-        context.set_bucket(db.bucket("smugmug").unwrap());
-
-        let err = context.scan_tree().await.unwrap_err();
+        let err = scan_source(&source, &db).await.unwrap_err();
         assert!(format!("{err:#}").contains("401"), "{err:#}");
 
         // Nothing fabricated in the bucket.
-        assert_eq!(context.file_count, 0);
         assert_eq!(db.bucket("smugmug").unwrap().count().unwrap(), 0);
     }
 
@@ -278,11 +281,11 @@ mod tests {
             .local_addr()
             .unwrap()
             .port();
-        let strategy = Arc::new(local_strategy(format!("http://127.0.0.1:{port}/api/v2")));
-        let mut context = StorageStrategyContext::new(strategy, "smugmug".to_string());
+        let db = DB::open_in_memory().unwrap();
+        let source = local_strategy(format!("http://127.0.0.1:{port}/api/v2"));
 
-        assert!(context.scan_tree().await.is_err());
-        assert_eq!(context.file_count, 0);
+        assert!(scan_source(&source, &db).await.is_err());
+        assert_eq!(db.bucket("smugmug").unwrap().count().unwrap(), 0);
     }
 
     #[test]
@@ -291,12 +294,12 @@ mod tests {
 
         // Test mock mode enabled
         config.mock_mode = true;
-        let strategy = SmugMugStrategy::new(config.clone()).unwrap();
+        let strategy = SmugMugSource::new(config.clone()).unwrap();
         assert!(strategy.config.mock_mode);
 
         // Test mock mode disabled
         config.mock_mode = false;
-        let strategy = SmugMugStrategy::new(config.clone()).unwrap();
+        let strategy = SmugMugSource::new(config.clone()).unwrap();
         assert!(!strategy.config.mock_mode);
     }
 
@@ -306,7 +309,7 @@ mod tests {
 
         // Test with user nickname
         config.user_nickname = Some("photographer".to_string());
-        let strategy = SmugMugStrategy::new(config.clone()).unwrap();
+        let strategy = SmugMugSource::new(config.clone()).unwrap();
         assert_eq!(
             strategy.config.user_nickname,
             Some("photographer".to_string())
@@ -314,7 +317,7 @@ mod tests {
 
         // Test without user nickname
         config.user_nickname = None;
-        let strategy = SmugMugStrategy::new(config.clone()).unwrap();
+        let strategy = SmugMugSource::new(config.clone()).unwrap();
         assert_eq!(strategy.config.user_nickname, None);
     }
 
