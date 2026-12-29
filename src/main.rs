@@ -1,9 +1,12 @@
-use anyhow::Result;
+use anyhow::{Context, Result};
 use clap::{Parser, Subcommand, ValueEnum};
-use std::path::PathBuf;
-use tracing::{debug, error, info, warn};
-use wupdedup::storage::local::FileInfo;
-use wupdedup::{config, db, dedupe, logging, profiler, storage};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use tracing::{debug, error, info};
+use wupdedup::journal::Journal;
+use wupdedup::plan::apply::{Applier, Remotes};
+use wupdedup::storage::local::LocalFs;
+use wupdedup::{config, db, dedupe, logging, plan, profiler, storage};
 
 #[derive(Parser, Debug)]
 #[command(name = "wupdedup")]
@@ -20,6 +23,12 @@ struct Cli {
     /// WUPDEDUP_DB_FILE]
     #[arg(short, long)]
     db_file: Option<String>,
+
+    /// Action journal (SQLite) written by apply [default:
+    /// <db_file>.journal.db; config key journal_file, env
+    /// WUPDEDUP_JOURNAL_FILE]
+    #[arg(long)]
+    journal_file: Option<String>,
 
     /// Log the total run time [config key profile.enabled, env
     /// WUPDEDUP_PROFILE__ENABLED]
@@ -67,6 +76,32 @@ enum Commands {
         dry_run: bool,
     },
 
+    /// Write a reviewable plan (JSON) of the actions for every duplicate
+    Plan {
+        /// What to do with duplicates: delete, move, symlink, or archive
+        #[arg(long, value_enum, default_value = "delete")]
+        strategy: Strategy,
+
+        /// Target directory for move/archive strategies
+        #[arg(long)]
+        target_dir: Option<String>,
+
+        /// Write the plan to this file [default: stdout]
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
+
+    /// Re-verify and execute the actions of a plan file
+    Apply {
+        /// The plan file written by `wupdedup plan`
+        plan: PathBuf,
+
+        /// Execute the actions. Without this flag apply only reports what it
+        /// would do (after the safety check); nothing is changed.
+        #[arg(long)]
+        yes: bool,
+    },
+
     /// Show statistics about stored files
     Stats,
 }
@@ -96,11 +131,16 @@ async fn main() -> Result<()> {
     if let Some(db_file) = cli.db_file {
         config.db_file = db_file;
     }
+    if let Some(journal_file) = cli.journal_file {
+        config.journal_file = Some(journal_file);
+    }
     if cli.profile {
         config.profile.enabled = true;
     }
 
-    logging::init(&config.log_level)?;
+    // A plan written to stdout must not be mixed with log lines.
+    let plan_on_stdout = matches!(&cli.command, Some(Commands::Plan { out: None, .. }));
+    logging::init_to(&config.log_level, plan_on_stdout)?;
     debug!("Starting wupdedup");
 
     // Handle CLI commands
@@ -129,6 +169,16 @@ async fn main() -> Result<()> {
                 dry_run,
             } => {
                 run_dedupe(&config, show_only, strategy, target_dir, yes, dry_run).await?;
+            }
+            Commands::Plan {
+                strategy,
+                target_dir,
+                out,
+            } => {
+                run_plan(&config, strategy, target_dir, out)?;
+            }
+            Commands::Apply { plan, yes } => {
+                run_apply(&config, &plan, yes)?;
             }
             Commands::Stats => {
                 show_stats(&config).await?;
@@ -250,114 +300,31 @@ async fn run_dedupe(
         total_space_wasted / (1024 * 1024)
     );
 
-    // Apply deduplication if requested
+    // Apply deduplication if requested: plan + apply, as `wupdedup plan`
+    // and `wupdedup apply` would.
     if !show_only && total_duplicate_groups > 0 {
         if let Some(strat) = strategy {
-            // Convert CLI strategy to dedupe module strategy
-            let dedupe_strategy = match strat {
-                Strategy::Delete => dedupe::DedupeStrategy::Delete,
-                Strategy::Move => {
-                    let dir = target_dir.as_ref().ok_or_else(|| {
-                        anyhow::anyhow!("--target-dir required for move strategy")
-                    })?;
-                    dedupe::DedupeStrategy::Move(PathBuf::from(dir))
-                }
-                Strategy::Symlink => dedupe::DedupeStrategy::Symlink,
-                Strategy::Archive => {
-                    let dir = target_dir.as_ref().ok_or_else(|| {
-                        anyhow::anyhow!("--target-dir required for archive strategy")
-                    })?;
-                    dedupe::DedupeStrategy::Archive(PathBuf::from(dir))
-                }
-            };
+            let dedupe_strategy = to_dedupe_strategy(strat, target_dir.as_deref())?;
+            let plan = plan::build_plan(&db, &dedupe_strategy)?;
+            db.close()?;
+            let bytes = plan.to_bytes()?;
+            let plan_id = plan::plan_id(&bytes);
 
             // Report-only unless the user explicitly opted in with --yes.
-            let report_only = !yes && !dry_run;
-            let engine = dedupe::DedupeEngine::new(dedupe_strategy, dry_run || report_only);
-
+            let execute = yes && !dry_run;
             println!("\n=== Applying Deduplication ===");
             if dry_run {
                 println!("[DRY RUN MODE - No files will be modified]");
-            } else if report_only {
+            } else if !execute {
                 println!("[REPORT ONLY - No files will be modified; pass --yes to apply]");
             }
 
-            let mut total_result = dedupe::DedupeResult::default();
-
-            // Process duplicates from each bucket
-            for bucket_name in &bucket_names {
-                let bucket = db.bucket(bucket_name)?;
-                // Only local trees are acted on: other sources' keys are not
-                // local paths, even when they carry a BLAKE3 digest.
-                let kind = bucket.kind()?;
-                if kind.as_deref() != Some("local") {
-                    debug!(
-                        "Not acting on source '{}' (kind {:?}): not a local tree",
-                        bucket_name, kind
-                    );
-                    continue;
-                }
-
-                for group in bucket.duplicate_groups()? {
-                    let hash = &group.hash;
-                    // Rebuild the scan records; the engine re-checks each one
-                    // against the disk before acting. Rows that are not local
-                    // files (no BLAKE3 digest or mtime, e.g. SmugMug) are
-                    // skipped.
-                    let mut records: Vec<FileInfo> = Vec::new();
-
-                    for row in &group.files {
-                        match FileInfo::from_row(row) {
-                            Ok(file_info) => {
-                                // lstat: a dangling symlink still counts as present
-                                if std::fs::symlink_metadata(&file_info.path).is_ok() {
-                                    records.push(file_info);
-                                } else {
-                                    warn!("File no longer exists: {:?}", file_info.path);
-                                }
-                            }
-                            Err(e) => {
-                                warn!("Not a local file record '{}': {:#}", row.key(), e);
-                            }
-                        }
-                    }
-
-                    // Only process if we have at least 2 existing files
-                    if records.len() >= 2 {
-                        // Sort by path for a deterministic kept file
-                        records.sort_by(|a, b| a.path.cmp(&b.path));
-                        debug!(
-                            "Processing {} duplicates with hash: {}",
-                            records.len(),
-                            hash
-                        );
-                        match engine.process_duplicates(&records) {
-                            Ok(result) => total_result.merge(result),
-                            Err(e) => {
-                                error!("Failed to process duplicate group {}: {:#}", hash, e);
-                                total_result.failed += records.len() - 1;
-                            }
-                        }
-                    } else if records.len() == 1 {
-                        debug!("Only one file remains for hash {}, skipping", hash);
-                    }
-                }
+            let result = apply_plan(config, &plan, &plan_id, None, execute)?;
+            print_outcome(&result, "Deduplication Complete");
+            if result.failed > 0 {
+                anyhow::bail!("{} dedupe action(s) failed", result.failed);
             }
-
-            if !total_result.refused.is_empty() {
-                println!("\n=== Refused by safety check ===");
-                for reason in &total_result.refused {
-                    println!("  {}", reason);
-                }
-            }
-
-            println!("\n=== Deduplication Complete ===");
-            println!("{}", total_result.summary());
-
-            if total_result.failed > 0 {
-                db.close()?;
-                anyhow::bail!("{} dedupe action(s) failed", total_result.failed);
-            }
+            return Ok(());
         } else {
             println!("\nNote: Use --strategy to choose an action for duplicates.");
             println!("Available strategies: delete, move, symlink, archive");
@@ -367,6 +334,130 @@ async fn run_dedupe(
 
     db.close()?;
 
+    Ok(())
+}
+
+fn to_dedupe_strategy(
+    strategy: Strategy,
+    target_dir: Option<&str>,
+) -> Result<dedupe::DedupeStrategy> {
+    Ok(match strategy {
+        Strategy::Delete => dedupe::DedupeStrategy::Delete,
+        Strategy::Move => dedupe::DedupeStrategy::Move(PathBuf::from(
+            target_dir.ok_or_else(|| anyhow::anyhow!("--target-dir required for move strategy"))?,
+        )),
+        Strategy::Symlink => dedupe::DedupeStrategy::Symlink,
+        Strategy::Archive => dedupe::DedupeStrategy::Archive(PathBuf::from(
+            target_dir
+                .ok_or_else(|| anyhow::anyhow!("--target-dir required for archive strategy"))?,
+        )),
+    })
+}
+
+/// Apply `plan` (id `plan_id`, read from `file`): journal opened for
+/// writing when executing, read-only (to show done actions) otherwise.
+fn apply_plan(
+    config: &config::Config,
+    plan: &plan::Plan,
+    plan_id: &str,
+    file: Option<&str>,
+    execute: bool,
+) -> Result<dedupe::DedupeResult> {
+    let journal_path = config.journal_path();
+    let journal = if execute {
+        Some(Journal::open(&journal_path)?)
+    } else {
+        Journal::open_read_only(&journal_path)?
+    };
+    let mut applier = Applier::new(execute, journal, &LocalFs, Remotes::new(&config.rclone));
+    let result = applier.apply(plan, plan_id, file)?;
+    if execute {
+        info!("Journal: {}", journal_path.display());
+    }
+    Ok(result)
+}
+
+fn print_outcome(result: &dedupe::DedupeResult, title: &str) {
+    if !result.refused.is_empty() {
+        println!("\n=== Refused by safety check ===");
+        for reason in &result.refused {
+            println!("  {}", reason);
+        }
+    }
+    if !result.failures.is_empty() {
+        println!("\n=== Failed ===");
+        for failure in &result.failures {
+            println!("  {}", failure);
+        }
+    }
+    println!("\n=== {title} ===");
+    println!("{}", result.summary());
+}
+
+fn run_plan(
+    config: &config::Config,
+    strategy: Strategy,
+    target_dir: Option<String>,
+    out: Option<PathBuf>,
+) -> Result<()> {
+    let strategy = to_dedupe_strategy(strategy, target_dir.as_deref())?;
+    // Read-only: a typo in --db-file never creates an empty index.
+    let db = db::DB::open(&config.db_file, db::Mode::ReadOnly)?;
+    let plan = plan::build_plan(&db, &strategy)?;
+    db.close()?;
+    let bytes = plan.to_bytes()?;
+    let summary = format!(
+        "Plan {}: {} groups, {} actions (strategy {}), {} for review",
+        &plan::plan_id(&bytes)[..16],
+        plan.groups.len(),
+        plan.action_count(),
+        plan.strategy,
+        plan.review.len()
+    );
+    match out {
+        Some(path) => {
+            std::fs::write(&path, &bytes)
+                .with_context(|| format!("Failed to write plan {}", path.display()))?;
+            println!("{summary}");
+            println!("Written to {}", path.display());
+            println!(
+                "Review or edit it, then: wupdedup apply {} (add --yes to execute)",
+                path.display()
+            );
+        }
+        None => {
+            std::io::stdout().write_all(&bytes)?;
+            eprintln!("{summary}");
+        }
+    }
+    Ok(())
+}
+
+fn run_apply(config: &config::Config, path: &Path, yes: bool) -> Result<()> {
+    let bytes =
+        std::fs::read(path).with_context(|| format!("Failed to read plan {}", path.display()))?;
+    let plan_id = plan::plan_id(&bytes);
+    let plan =
+        plan::Plan::parse(&bytes).with_context(|| format!("Cannot apply {}", path.display()))?;
+
+    println!(
+        "\n=== Applying plan {} (id {}, {} actions) ===",
+        path.display(),
+        &plan_id[..16],
+        plan.action_count()
+    );
+    if !yes {
+        println!("[REPORT ONLY - No files will be modified; pass --yes to apply]");
+    }
+    let shown = path.display().to_string();
+    let result = apply_plan(config, &plan, &plan_id, Some(&shown), yes)?;
+    print_outcome(&result, "Apply Complete");
+    if yes {
+        println!("Journal: {}", config.journal_path().display());
+    }
+    if result.failed > 0 {
+        anyhow::bail!("{} action(s) failed", result.failed);
+    }
     Ok(())
 }
 

@@ -1047,3 +1047,373 @@ fn test_dedupe_reports_cross_source_matches() -> Result<()> {
         .stdout(predicate::str::contains("img.jpg"));
     Ok(())
 }
+
+// ---- plan / apply (plan 002 P5) ----
+
+fn run(dir: &Path, args: &[&std::ffi::OsStr]) -> Result<assert_cmd::assert::Assert> {
+    Ok(wupdedup(dir)?.args(args).assert())
+}
+
+/// `wupdedup --db-file DB <args...>` in `dir`.
+fn cmd(dir: &Path, db: &Path, args: &[&str]) -> Result<assert_cmd::assert::Assert> {
+    let mut all: Vec<&std::ffi::OsStr> = vec!["--db-file".as_ref(), db.as_os_str()];
+    all.extend(args.iter().map(std::ffi::OsStr::new));
+    run(dir, &all)
+}
+
+/// A temp dir with a tree of files, scanned into `test.db`.
+struct Library {
+    dir: TempDir,
+    root: std::path::PathBuf,
+    db: std::path::PathBuf,
+}
+
+impl Library {
+    fn new(files: &[(&str, &str)]) -> Result<Self> {
+        let dir = TempDir::new()?;
+        let root = dir.path().join("lib");
+        for (rel, content) in files {
+            let p = root.join(rel);
+            fs::create_dir_all(p.parent().unwrap())?;
+            fs::write(p, content)?;
+        }
+        let root = fs::canonicalize(&root)?;
+        let db = dir.path().join("test.db");
+        let lib = Self { dir, root, db };
+        lib.scan()?;
+        Ok(lib)
+    }
+
+    fn scan(&self) -> Result<()> {
+        cmd(
+            self.dir.path(),
+            &self.db,
+            &["scan", "--local", self.root.to_str().unwrap()],
+        )?
+        .success();
+        Ok(())
+    }
+
+    fn path(&self, rel: &str) -> std::path::PathBuf {
+        self.root.join(rel)
+    }
+
+    fn plan_file(&self, name: &str, extra: &[&str]) -> Result<std::path::PathBuf> {
+        let out = self.dir.path().join(name);
+        let mut args = vec!["plan", "--out", out.to_str().unwrap()];
+        args.extend_from_slice(extra);
+        cmd(self.dir.path(), &self.db, &args)?.success();
+        Ok(out)
+    }
+
+    fn apply(&self, plan: &Path, yes: bool) -> Result<assert_cmd::assert::Assert> {
+        let mut args = vec!["apply", plan.to_str().unwrap()];
+        if yes {
+            args.push("--yes");
+        }
+        cmd(self.dir.path(), &self.db, &args)
+    }
+
+    fn journal(&self) -> std::path::PathBuf {
+        self.dir.path().join("test.db.journal.db")
+    }
+}
+
+fn read_json(path: &Path) -> Result<serde_json::Value> {
+    Ok(serde_json::from_slice(&fs::read(path)?)?)
+}
+
+fn write_json(path: &Path, value: &serde_json::Value) -> Result<()> {
+    Ok(fs::write(path, serde_json::to_vec_pretty(value)?)?)
+}
+
+/// The group whose kept file ends with `name`.
+fn group_kept<'a>(plan: &'a mut serde_json::Value, name: &str) -> &'a mut serde_json::Value {
+    plan["groups"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|g| g["keep"]["path"].as_str().unwrap().ends_with(name))
+        .unwrap_or_else(|| panic!("no group keeps {name}"))
+}
+
+/// DoD: scan -> plan -> edit the plan (drop one action, keep another file)
+/// -> apply --yes: the disk ends up as the edited plan says.
+#[test]
+fn test_plan_edit_apply_round_trip() -> Result<()> {
+    let lib = Library::new(&[
+        ("a/1.txt", "alpha"),
+        ("a/2.txt", "alpha"),
+        ("a/3.txt", "alpha"),
+        ("b/1.txt", "beta!"),
+        ("b/2.txt", "beta!"),
+        ("u.txt", "unique"),
+    ])?;
+    let plan_path = lib.plan_file("plan.json", &[])?;
+    let mut plan = read_json(&plan_path)?;
+    assert_eq!(plan["format"], "wupdedup-plan");
+    assert_eq!(plan["version"], 1);
+    assert_eq!(plan["groups"].as_array().unwrap().len(), 2);
+
+    // Group a: keep a/1, but do not touch a/3.
+    let a = group_kept(&mut plan, "a/1.txt");
+    let actions = a["actions"].as_array_mut().unwrap();
+    assert_eq!(actions.len(), 2);
+    actions.retain(|x| !x["file"]["path"].as_str().unwrap().ends_with("a/3.txt"));
+    // Group b: keep b/2 instead of b/1.
+    let b = group_kept(&mut plan, "b/1.txt");
+    let old_keep = b["keep"].take();
+    b["keep"] = b["actions"][0]["file"].take();
+    b["actions"][0]["file"] = old_keep;
+    write_json(&plan_path, &plan)?;
+
+    lib.apply(&plan_path, true)?
+        .success()
+        .stdout(predicate::str::contains("deleted: 2"))
+        .stdout(predicate::str::contains("Apply Complete"));
+
+    assert!(lib.path("a/1.txt").exists());
+    assert!(!lib.path("a/2.txt").exists());
+    assert!(
+        lib.path("a/3.txt").exists(),
+        "its action was removed from the plan"
+    );
+    assert!(!lib.path("b/1.txt").exists(), "no longer the kept file");
+    assert!(lib.path("b/2.txt").exists(), "the plan now keeps it");
+    assert!(lib.path("u.txt").exists());
+    assert!(lib.journal().exists());
+    Ok(())
+}
+
+/// apply without --yes reports and changes nothing, not even the journal.
+#[test]
+fn test_apply_without_yes_is_report_only() -> Result<()> {
+    let lib = Library::new(&[("1.txt", "same"), ("2.txt", "same")])?;
+    let plan_path = lib.plan_file("plan.json", &[])?;
+    lib.apply(&plan_path, false)?
+        .success()
+        .stdout(predicate::str::contains("REPORT ONLY"))
+        .stdout(predicate::str::contains("deleted: 1"));
+    assert!(lib.path("2.txt").exists());
+    assert!(!lib.journal().exists());
+    Ok(())
+}
+
+/// DoD: a file changed or deleted after `plan` is refused; the other
+/// actions still run.
+#[test]
+fn test_apply_refuses_stale_plan_entries() -> Result<()> {
+    let lib = Library::new(&[
+        ("1.txt", "same content"),
+        ("2.txt", "same content"),
+        ("3.txt", "same content"),
+        ("4.txt", "same content"),
+    ])?;
+    let plan_path = lib.plan_file("plan.json", &[])?;
+    fs::write(lib.path("2.txt"), "edited after the plan")?;
+    fs::remove_file(lib.path("3.txt"))?;
+
+    lib.apply(&plan_path, true)?
+        .success()
+        .stdout(predicate::str::contains("Refused by safety check"))
+        .stdout(predicate::str::contains("size changed since scan"))
+        .stdout(predicate::str::contains("no longer exists"))
+        .stdout(predicate::str::contains("deleted: 1"));
+    assert!(lib.path("1.txt").exists());
+    assert_eq!(
+        fs::read_to_string(lib.path("2.txt"))?,
+        "edited after the plan"
+    );
+    assert!(!lib.path("4.txt").exists());
+    Ok(())
+}
+
+/// A changed kept file refuses its whole group: deleting the duplicates
+/// could lose the content.
+#[test]
+fn test_apply_refuses_group_whose_kept_file_changed() -> Result<()> {
+    let lib = Library::new(&[("1.txt", "same"), ("2.txt", "same")])?;
+    let plan_path = lib.plan_file("plan.json", &[])?;
+    fs::write(lib.path("1.txt"), "kept file edited")?;
+    lib.apply(&plan_path, true)?
+        .success()
+        .stdout(predicate::str::contains("Kept file"))
+        .stdout(predicate::str::contains("deleted: 0"));
+    assert!(lib.path("2.txt").exists());
+    Ok(())
+}
+
+/// DoD: the journal is a separate file: deleting and rebuilding the index
+/// does not lose it, and re-applying the same plan skips the done actions.
+#[test]
+fn test_journal_survives_index_rebuild() -> Result<()> {
+    let lib = Library::new(&[("1.txt", "same"), ("2.txt", "same"), ("3.txt", "same")])?;
+    let plan_path = lib.plan_file("plan.json", &[])?;
+    lib.apply(&plan_path, true)?
+        .success()
+        .stdout(predicate::str::contains("deleted: 2"));
+
+    for suffix in ["", "-wal", "-shm"] {
+        let _ = fs::remove_file(format!("{}{suffix}", lib.db.display()));
+    }
+    assert!(!lib.db.exists());
+    lib.scan()?;
+    assert!(lib.journal().exists());
+
+    lib.apply(&plan_path, true)?
+        .success()
+        .stdout(predicate::str::contains("already done: 2"))
+        .stdout(predicate::str::contains("deleted: 0"))
+        .stdout(predicate::str::contains("Refused").not());
+    assert!(lib.path("1.txt").exists());
+    Ok(())
+}
+
+/// --journal-file puts the journal elsewhere.
+#[test]
+fn test_journal_file_option() -> Result<()> {
+    let lib = Library::new(&[("1.txt", "same"), ("2.txt", "same")])?;
+    let plan_path = lib.plan_file("plan.json", &[])?;
+    let journal = lib.dir.path().join("j/actions.db");
+    cmd(
+        lib.dir.path(),
+        &lib.db,
+        &[
+            "--journal-file",
+            journal.to_str().unwrap(),
+            "apply",
+            plan_path.to_str().unwrap(),
+            "--yes",
+        ],
+    )?
+    .success();
+    assert!(journal.exists());
+    assert!(!lib.journal().exists());
+    Ok(())
+}
+
+/// DoD: `review` entries are never applied, whatever they list.
+#[test]
+fn test_review_entries_are_never_applied() -> Result<()> {
+    let lib = Library::new(&[("1.txt", "same"), ("2.txt", "same"), ("x.txt", "other")])?;
+    let plan_path = lib.plan_file("plan.json", &[])?;
+    let mut plan = read_json(&plan_path)?;
+    assert_eq!(plan["review"], serde_json::json!([]));
+    // Move the only action into review, and list another file there too.
+    let action = plan["groups"][0]["actions"]
+        .as_array_mut()
+        .unwrap()
+        .remove(0);
+    let x = lib.path("x.txt");
+    plan["review"] = serde_json::json!([{
+        "kind": "similar-image",
+        "reason": "looks alike",
+        "files": [
+            {"source": "local", "file": action["file"]},
+            {"source": "local", "file": {"path": x, "size": 5, "hashes": {}}}
+        ],
+        "evidence": {"op": "delete", "distance": 3}
+    }]);
+    write_json(&plan_path, &plan)?;
+
+    lib.apply(&plan_path, true)?
+        .success()
+        .stdout(predicate::str::contains("deleted: 0"));
+    assert!(lib.path("1.txt").exists());
+    assert!(lib.path("2.txt").exists());
+    assert!(x.exists());
+    Ok(())
+}
+
+/// DoD: the same index gives byte-identical plans (also on stdout).
+#[test]
+fn test_plans_from_the_same_index_are_byte_identical() -> Result<()> {
+    let lib = Library::new(&[
+        ("z/1.jpg", "one"),
+        ("y/1.jpg", "one"),
+        ("x/1.jpg", "one"),
+        ("2.jpg", "two"),
+        ("w/2.jpg", "two"),
+    ])?;
+    let first = fs::read(lib.plan_file("p1.json", &[])?)?;
+    let second = fs::read(lib.plan_file("p2.json", &[])?)?;
+    assert_eq!(first, second);
+    let stdout = cmd(lib.dir.path(), &lib.db, &["plan"])?
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    assert_eq!(stdout, first, "stdout carries only the plan");
+
+    let target = lib.dir.path().join("dups");
+    let target = target.to_str().unwrap();
+    let m1 = fs::read(lib.plan_file("m1.json", &["--strategy", "move", "--target-dir", target])?)?;
+    let m2 = fs::read(lib.plan_file("m2.json", &["--strategy", "move", "--target-dir", target])?)?;
+    assert_eq!(m1, m2);
+    // The 1.jpg duplicates got distinct move targets.
+    let plan: serde_json::Value = serde_json::from_slice(&m1)?;
+    let mut targets: Vec<&str> = plan["groups"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|g| g["actions"].as_array().unwrap())
+        .map(|a| a["to"].as_str().unwrap())
+        .collect();
+    let n = targets.len();
+    targets.sort();
+    targets.dedup();
+    assert_eq!((n, targets.len()), (3, 3));
+    Ok(())
+}
+
+/// A moved duplicate lands at the plan's target; the journal keeps the
+/// source and target (enough to undo).
+#[test]
+fn test_apply_move_plan_records_targets() -> Result<()> {
+    let lib = Library::new(&[("a.txt", "same"), ("b.txt", "same")])?;
+    let target = lib.dir.path().join("dups");
+    let plan_path = lib.plan_file(
+        "plan.json",
+        &[
+            "--strategy",
+            "move",
+            "--target-dir",
+            target.to_str().unwrap(),
+        ],
+    )?;
+    lib.apply(&plan_path, true)?
+        .success()
+        .stdout(predicate::str::contains("moved: 1"));
+    assert!(!lib.path("b.txt").exists());
+    assert_eq!(fs::read_to_string(target.join("b.txt"))?, "same");
+
+    let plan_id = blake3::hash(&fs::read(&plan_path)?).to_hex().to_string();
+    let journal = wupdedup::journal::Journal::open_read_only(&lib.journal())?.unwrap();
+    let rows = journal.rows(&plan_id)?;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].status, wupdedup::journal::Status::Done);
+    assert_eq!(rows[0].entry.op, "move");
+    assert_eq!(
+        rows[0].entry.path,
+        lib.path("b.txt").to_str().unwrap().as_bytes()
+    );
+    assert_eq!(
+        rows[0].entry.dest.as_deref(),
+        Some(target.join("b.txt").to_str().unwrap().as_bytes())
+    );
+    Ok(())
+}
+
+#[test]
+fn test_apply_rejects_a_file_that_is_not_a_plan() -> Result<()> {
+    let lib = Library::new(&[("a.txt", "a")])?;
+    let bogus = lib.dir.path().join("bogus.json");
+    fs::write(
+        &bogus,
+        "{\"format\": \"something\", \"version\": 1, \"strategy\": \"x\", \"groups\": []}",
+    )?;
+    lib.apply(&bogus, true)?
+        .failure()
+        .stderr(predicate::str::contains("Not a wupdedup plan"));
+    Ok(())
+}

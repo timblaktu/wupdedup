@@ -1,11 +1,15 @@
+//! Dedupe strategies, the local safety gate, and [`DedupeEngine`], which
+//! applies a strategy to one group of local duplicates through the same
+//! plan/apply code as `wupdedup plan` + `wupdedup apply`.
+
 use anyhow::{Context, Result};
 use std::fs;
 use std::path::{Path, PathBuf};
-use tracing::{error, info, warn};
 
-use crate::db::path_bytes;
+use crate::plan::apply::{Applier, Remotes};
+use crate::plan::{FileEvidence, KIND_LOCAL, Key, finish_groups, group_with_actions};
 use crate::storage::Mutator;
-use crate::storage::local::{FileInfo, LocalFs, hash_file};
+use crate::storage::local::{FileInfo, HASH_ALGO, LocalFs, hash_file};
 
 #[derive(Debug, Clone)]
 pub enum DedupeStrategy {
@@ -17,7 +21,8 @@ pub enum DedupeStrategy {
 
 /// Applies a strategy to groups of local duplicates. Every delete and move
 /// goes through a [`Mutator`] (local filesystem by default), and only after
-/// the safety gate passed for that duplicate.
+/// the safety gate passed for that duplicate. Nothing is journaled: plans
+/// applied with `wupdedup apply` are.
 pub struct DedupeEngine {
     strategy: DedupeStrategy,
     dry_run: bool,
@@ -46,241 +51,94 @@ impl DedupeEngine {
     /// Process a group of duplicate files.
     ///
     /// `files[0]` is kept; every other entry is a duplicate. Each entry is the
-    /// index record from the scan. Before any action (in dry runs too, so the
-    /// preview is honest) the kept file and each duplicate must pass the
-    /// safety gate (`verify_unchanged`), the two must be distinct files, and
-    /// their scanned hashes must agree; otherwise the duplicate is refused,
-    /// counted as skipped and reported in `DedupeResult::refused`.
+    /// index record from the scan. The group becomes a one-group plan (the
+    /// same actions `wupdedup plan` would write) and is applied: before any
+    /// action (in dry runs too, so the preview is honest) the kept file and
+    /// each duplicate must pass the safety gate (`verify_unchanged`), the two
+    /// must be distinct files, and their scanned hashes must agree; otherwise
+    /// the duplicate is refused, counted as skipped and reported in
+    /// `DedupeResult::refused`.
     pub fn process_duplicates(&self, files: &[FileInfo]) -> Result<DedupeResult> {
-        let mut result = DedupeResult::default();
         if files.len() < 2 {
-            return Ok(result);
+            return Ok(DedupeResult::default());
         }
-
-        // Keep the first file as the original
-        let original = &files[0];
-        let duplicates = &files[1..];
-
-        if is_missing(&original.path) {
-            warn!(
-                "Original file not found: {}, skipping group",
-                original.path.display()
-            );
-            result.skipped = files.len();
-            return Ok(result);
-        }
-
-        // Full check of the kept file, including a re-hash, once per group.
-        if let Err(reason) = verify_unchanged(original, true) {
-            let msg = format!(
-                "Kept file {} failed the safety check ({}); skipping its group",
-                original.path.display(),
-                reason
-            );
-            warn!("{}", msg);
-            result.refused.push(msg);
-            result.skipped = duplicates.len();
-            return Ok(result);
-        }
-
-        info!(
-            "Processing {} duplicates of {}",
-            duplicates.len(),
-            original.path.display()
-        );
-
-        for dup_info in duplicates {
-            if is_missing(&dup_info.path) {
-                warn!("File not found: {}", dup_info.path.display());
-                result.skipped += 1;
-                continue;
-            }
-
-            if let Err(reason) = check_pair(original, dup_info) {
-                let msg = format!(
-                    "Refusing {} (kept: {}): {}",
-                    dup_info.path.display(),
-                    original.path.display(),
-                    reason
-                );
-                warn!("{}", msg);
-                result.refused.push(msg);
-                result.skipped += 1;
-                continue;
-            }
-
-            let file_size = dup_info.size;
-            let duplicate = dup_info.path.as_path();
-
-            match self.apply_strategy(&original.path, duplicate) {
-                Ok(action) => {
-                    match action {
-                        DedupeAction::Deleted => {
-                            result.deleted += 1;
-                            result.space_freed += file_size;
-                        }
-                        DedupeAction::Moved => {
-                            result.moved += 1;
-                            // Moving doesn't free space, just relocates it
-                        }
-                        DedupeAction::Symlinked => {
-                            result.symlinked += 1;
-                            result.space_freed += file_size;
-                        }
-                        DedupeAction::Archived => {
-                            result.archived += 1;
-                            // Archiving doesn't free space, just relocates it
-                        }
-                        DedupeAction::Skipped => result.skipped += 1,
-                    }
-                }
-                Err(e) => {
-                    error!(
-                        "Failed to process duplicate {}: {:#}",
-                        duplicate.display(),
-                        e
-                    );
-                    result.failed += 1;
-                }
-            }
-        }
-
-        Ok(result)
-    }
-
-    fn apply_strategy(&self, original: &Path, duplicate: &Path) -> Result<DedupeAction> {
-        if self.dry_run {
-            info!(
-                "[DRY RUN] Would apply {:?} to {}",
-                self.strategy,
-                duplicate.display()
-            );
-            return Ok(match self.strategy {
-                DedupeStrategy::Delete => DedupeAction::Deleted,
-                DedupeStrategy::Move(_) => DedupeAction::Moved,
-                DedupeStrategy::Symlink => DedupeAction::Symlinked,
-                DedupeStrategy::Archive(_) => DedupeAction::Archived,
-            });
-        }
-
-        match &self.strategy {
-            DedupeStrategy::Delete => {
-                self.mutator.delete(&path_bytes(duplicate))?;
-                info!("Deleted: {}", duplicate.display());
-                Ok(DedupeAction::Deleted)
-            }
-
-            DedupeStrategy::Move(target_dir) => {
-                let file_name = duplicate
-                    .file_name()
-                    .ok_or_else(|| anyhow::anyhow!("Invalid file name"))?;
-                let target_path = target_dir.join(file_name);
-
-                // Add timestamp if file already exists at target
-                let final_target = if target_path.exists() {
-                    let timestamp = jiff::Timestamp::now().as_second();
-                    let stem = target_path.file_stem().unwrap_or_default();
-                    let ext = target_path.extension();
-                    let new_name = if let Some(ext) = ext {
-                        format!(
-                            "{}_{}.{}",
-                            stem.to_string_lossy(),
-                            timestamp,
-                            ext.to_string_lossy()
-                        )
-                    } else {
-                        format!("{}_{}", stem.to_string_lossy(), timestamp)
-                    };
-                    target_dir.join(new_name)
-                } else {
-                    target_path
-                };
-
-                // Creates the target directory; never overwrites.
-                self.mutator
-                    .move_to(&path_bytes(duplicate), &path_bytes(&final_target))?;
-                info!(
-                    "Moved: {} -> {}",
-                    duplicate.display(),
-                    final_target.display()
-                );
-                Ok(DedupeAction::Moved)
-            }
-
-            DedupeStrategy::Symlink => {
-                #[cfg(unix)]
-                {
-                    // Absolute target, so the link does not resolve relative
-                    // to the duplicate's directory.
-                    let target = fs::canonicalize(original).with_context(|| {
-                        format!("Failed to resolve kept file {}", original.display())
-                    })?;
-                    // Create the link next to the duplicate, then rename it
-                    // over the duplicate: rename is atomic, so on any failure
-                    // the duplicate is still there.
-                    let file_name = duplicate
-                        .file_name()
-                        .ok_or_else(|| anyhow::anyhow!("Invalid file name"))?;
-                    let tmp = duplicate.with_file_name(format!(
-                        ".{}.wupdedup-tmp-{}",
-                        file_name.to_string_lossy(),
-                        std::process::id()
-                    ));
-                    std::os::unix::fs::symlink(&target, &tmp).with_context(|| {
-                        format!(
-                            "Failed to create temporary symlink {} to {}",
-                            tmp.display(),
-                            target.display()
-                        )
-                    })?;
-                    if let Err(e) = fs::rename(&tmp, duplicate) {
-                        let _ = fs::remove_file(&tmp);
-                        return Err(e).with_context(|| {
-                            format!(
-                                "Failed to replace {} with a symlink to {}",
-                                duplicate.display(),
-                                target.display()
-                            )
-                        });
-                    }
-                    info!("Symlinked: {} -> {}", duplicate.display(), target.display());
-                    Ok(DedupeAction::Symlinked)
-                }
-                #[cfg(not(unix))]
-                {
-                    warn!("Symlinks not supported on this platform");
-                    Ok(DedupeAction::Skipped)
-                }
-            }
-
-            DedupeStrategy::Archive(archive_dir) => {
-                // Similar to Move but preserves directory structure. An
-                // existing file at the target is never replaced: the move
-                // fails and the duplicate stays.
-                let relative_path = duplicate.strip_prefix("/").unwrap_or(duplicate);
-                let target_path = archive_dir.join(relative_path);
-                self.mutator
-                    .move_to(&path_bytes(duplicate), &path_bytes(&target_path))?;
-                info!(
-                    "Archived: {} -> {}",
-                    duplicate.display(),
-                    target_path.display()
-                );
-                Ok(DedupeAction::Archived)
-            }
-        }
+        let evidence: Vec<FileEvidence> = files
+            .iter()
+            .map(|f| FileEvidence {
+                path: Key::from(f.path.as_path()),
+                size: f.size,
+                mtime_ns: i64::try_from(f.modified.as_nanosecond()).ok(),
+                hashes: [(HASH_ALGO.to_string(), f.hash.clone())].into(),
+            })
+            .collect();
+        let mut groups = vec![group_with_actions(
+            &self.strategy,
+            "local",
+            KIND_LOCAL,
+            HASH_ALGO,
+            &files[0].hash,
+            evidence,
+        )];
+        finish_groups(&mut groups);
+        Applier::new(!self.dry_run, None, self.mutator.as_ref(), Remotes::none())
+            .apply_groups("", &groups)
     }
 }
 
+/// Replace `duplicate` with an absolute symlink to `original`: the link is
+/// created next to the duplicate, then renamed over it. rename is atomic,
+/// so on any failure the duplicate is still there.
+#[cfg(unix)]
+pub(crate) fn replace_with_symlink(original: &Path, duplicate: &Path) -> Result<()> {
+    // Absolute target, so the link does not resolve relative to the
+    // duplicate's directory.
+    let target = fs::canonicalize(original)
+        .with_context(|| format!("Failed to resolve kept file {}", original.display()))?;
+    let file_name = duplicate
+        .file_name()
+        .ok_or_else(|| anyhow::anyhow!("Invalid file name"))?;
+    let tmp = duplicate.with_file_name(format!(
+        ".{}.wupdedup-tmp-{}",
+        file_name.to_string_lossy(),
+        std::process::id()
+    ));
+    std::os::unix::fs::symlink(&target, &tmp).with_context(|| {
+        format!(
+            "Failed to create temporary symlink {} to {}",
+            tmp.display(),
+            target.display()
+        )
+    })?;
+    if let Err(e) = fs::rename(&tmp, duplicate) {
+        let _ = fs::remove_file(&tmp);
+        return Err(e).with_context(|| {
+            format!(
+                "Failed to replace {} with a symlink to {}",
+                duplicate.display(),
+                target.display()
+            )
+        });
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+pub(crate) fn replace_with_symlink(_original: &Path, _duplicate: &Path) -> Result<()> {
+    anyhow::bail!("Symlinks are not supported on this platform")
+}
+
 /// True only if nothing exists at `path` (not even a dangling symlink).
-fn is_missing(path: &Path) -> bool {
+pub(crate) fn is_missing(path: &Path) -> bool {
     matches!(fs::symlink_metadata(path), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
 }
 
 /// Safety gate for one file: it must still be a regular file (lstat, so a
 /// symlink fails), with the size and mtime recorded at scan time, and, when
 /// `rehash` is set, the same content hash. Returns the lstat metadata.
-fn verify_unchanged(file: &FileInfo, rehash: bool) -> std::result::Result<fs::Metadata, String> {
+pub(crate) fn verify_unchanged(
+    file: &FileInfo,
+    rehash: bool,
+) -> std::result::Result<fs::Metadata, String> {
     let meta = fs::symlink_metadata(&file.path).map_err(|e| format!("cannot stat: {e}"))?;
     if !meta.is_file() {
         return Err("not a regular file (symlink or special file)".to_string());
@@ -328,7 +186,10 @@ fn file_id(_meta: &fs::Metadata) -> Option<(u64, u64)> {
 /// (including a re-hash) at the start of the group; here its metadata is
 /// checked again cheaply, the duplicate is fully verified, and the two must
 /// be different files with the same scanned hash.
-fn check_pair(original: &FileInfo, duplicate: &FileInfo) -> std::result::Result<(), String> {
+pub(crate) fn check_pair(
+    original: &FileInfo,
+    duplicate: &FileInfo,
+) -> std::result::Result<(), String> {
     if original.hash != duplicate.hash {
         return Err(format!(
             "index records disagree on the hash (kept {}, duplicate {}); the index is stale, rescan",
@@ -367,6 +228,10 @@ pub struct DedupeResult {
     pub space_freed: u64,
     /// Why the safety gate refused files (each is also counted in `skipped`).
     pub refused: Vec<String>,
+    /// What went wrong in each failed action.
+    pub failures: Vec<String>,
+    /// Actions the journal records as done for this plan (not run again).
+    pub already_done: usize,
 }
 
 impl DedupeResult {
@@ -379,6 +244,8 @@ impl DedupeResult {
         self.failed += other.failed;
         self.space_freed += other.space_freed;
         self.refused.extend(other.refused);
+        self.failures.extend(other.failures);
+        self.already_done += other.already_done;
     }
 
     pub fn total_processed(&self) -> usize {
@@ -387,7 +254,7 @@ impl DedupeResult {
 
     pub fn summary(&self) -> String {
         format!(
-            "Processed: {} files (deleted: {}, moved: {}, symlinked: {}, archived: {}, skipped: {}, failed: {}), Space freed: {} MB",
+            "Processed: {} files (deleted: {}, moved: {}, symlinked: {}, archived: {}, skipped: {}, failed: {}, already done: {}), Space freed: {} MB",
             self.total_processed(),
             self.deleted,
             self.moved,
@@ -395,20 +262,10 @@ impl DedupeResult {
             self.archived,
             self.skipped,
             self.failed,
+            self.already_done,
             self.space_freed / (1024 * 1024)
         )
     }
-}
-
-#[derive(Debug)]
-enum DedupeAction {
-    Deleted,
-    Moved,
-    Symlinked,
-    Archived,
-    // Only constructed where symlinks are unsupported (non-Unix).
-    #[cfg_attr(unix, allow(dead_code))]
-    Skipped,
 }
 
 #[cfg(test)]
@@ -562,7 +419,8 @@ mod tests {
 
         assert!(file2.exists()); // Should not be deleted
         assert_eq!(result.deleted, 0);
-        assert_eq!(result.skipped, 2); // Both files skipped
+        assert_eq!(result.skipped, 1); // The duplicate is refused
+        assert!(result.refused[0].contains("Kept file"));
     }
 
     #[cfg(unix)]
@@ -879,6 +737,8 @@ mod tests {
             failed: 0,
             space_freed: 10 * 1024 * 1024, // 10 MB
             refused: Vec::new(),
+            failures: Vec::new(),
+            already_done: 0,
         };
 
         assert_eq!(result.total_processed(), 11);
