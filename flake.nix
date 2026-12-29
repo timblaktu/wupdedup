@@ -44,23 +44,20 @@
           src = craneLib.cleanCargoSource ./.;
           strictDeps = true;
 
-          # Build-time dependencies
-          nativeBuildInputs = with pkgs; [
-            pkg-config # Required for OpenSSL detection
-          ];
-
-          # Runtime dependencies and system libraries
-          buildInputs = with pkgs; [
-            openssl # Required by reqwest default features and object_store
-          ] ++ pkgs.lib.optionals pkgs.stdenv.hostPlatform.isDarwin [
+          # Runtime dependencies and system libraries. No OpenSSL: reqwest
+          # 0.13 uses rustls (aws-lc-rs) and object_store was removed.
+          buildInputs = pkgs.lib.optionals pkgs.stdenv.hostPlatform.isDarwin [
             # macOS-specific dependencies
             # Security/SystemConfiguration frameworks come with the default
             # Darwin SDK; darwin.apple_sdk.frameworks was removed from nixpkgs.
             pkgs.libiconv
           ];
 
-          # Essential environment variables for OpenSSL detection
-          PKG_CONFIG_PATH = "${pkgs.openssl.dev}/lib/pkgconfig";
+          # reqwest 0.13 verifies TLS against the OS trust store
+          # (rustls-platform-verifier); the Nix build sandbox has none, so
+          # Client::builder().build() fails ("builder error") in tests.
+          # Point it at nixpkgs' CA bundle for builds/checks.
+          SSL_CERT_FILE = "${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt";
 
           # Performance optimization for parallel builds
           CARGO_BUILD_JOBS = toString (if pkgs.stdenv.hostPlatform.isDarwin then 8 else 16);
@@ -182,7 +179,6 @@
             
             echo "🔨 Entering wupdedup development environment"
             echo "📦 Rust toolchain: $(rustc --version)"
-            echo "🔗 OpenSSL: ${pkgs.openssl.version}"
             echo "🛠️  Available tools: cargo-watch, cargo-nextest, rust-analyzer, and more"
             echo "🎨 Prompt: Your existing zsh config will show [nix:wupdedup] indicator"
             echo ""
