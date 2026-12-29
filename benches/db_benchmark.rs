@@ -1,6 +1,6 @@
 use criterion::{black_box, criterion_group, criterion_main, BenchmarkId, Criterion};
 use tempfile::tempdir;
-use wupdedup_rs::db::DB;
+use wupdedup::db::DB;
 
 fn bench_db_operations(c: &mut Criterion) {
     let mut group = c.benchmark_group("database_operations");
@@ -63,7 +63,7 @@ fn bench_db_operations(c: &mut Criterion) {
 }
 
 fn bench_db_scan(c: &mut Criterion) {
-    use wupdedup_rs::db::Scanner;
+    use wupdedup::db::Scanner;
 
     let mut group = c.benchmark_group("database_scanning");
 

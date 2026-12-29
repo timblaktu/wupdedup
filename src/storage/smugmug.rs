@@ -304,7 +304,10 @@ mod tests {
         // Test with user nickname
         config.user_nickname = Some("photographer".to_string());
         let strategy = SmugMugStrategy::new(config.clone()).unwrap();
-        assert_eq!(strategy.config.user_nickname, Some("photographer".to_string()));
+        assert_eq!(
+            strategy.config.user_nickname,
+            Some("photographer".to_string())
+        );
 
         // Test without user nickname
         config.user_nickname = None;
@@ -315,11 +318,11 @@ mod tests {
     #[test]
     fn test_smugmug_config_validation() {
         let config = create_test_config();
-        
+
         // Test that config is valid
         assert!(config.valid().unwrap());
         assert!(config.specified());
-        
+
         // Test with empty credentials (should be invalid)
         let mut invalid_config = config.clone();
         invalid_config.api_key = "".to_string();

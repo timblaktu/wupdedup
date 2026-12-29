@@ -42,9 +42,9 @@ impl DedupeEngine {
                 "Original file not found: {}, skipping group",
                 original.display()
             );
-            let result = DedupeResult { 
-                skipped: files.len(), 
-                ..Default::default() 
+            let result = DedupeResult {
+                skipped: files.len(),
+                ..Default::default()
             };
             return Ok(result);
         }

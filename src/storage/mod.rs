@@ -76,12 +76,17 @@ pub fn load_storage_strategy_contexts(config: &Config) -> Result<Vec<StorageStra
         if smugmug_config.specified() && smugmug_config.valid()? {
             let strategy: Arc<dyn StorageStrategy> = if smugmug_config.mock_mode {
                 info!("Using MOCK SmugMug strategy (no real API calls)");
-                Arc::new(smugmug_mock::MockSmugMugStrategy::new(smugmug_config.clone())?)
+                Arc::new(smugmug_mock::MockSmugMugStrategy::new(
+                    smugmug_config.clone(),
+                )?)
             } else {
                 Arc::new(smugmug::SmugMugStrategy::new(smugmug_config.clone())?)
             };
             contexts.push(StorageStrategyContext::new(strategy, "smugmug".to_string()));
-            debug!("Loaded SmugMugStrategy (mock: {})", smugmug_config.mock_mode);
+            debug!(
+                "Loaded SmugMugStrategy (mock: {})",
+                smugmug_config.mock_mode
+            );
         }
     }
 
