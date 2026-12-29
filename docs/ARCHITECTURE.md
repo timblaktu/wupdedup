@@ -29,7 +29,7 @@ wupdedup is a multicloud storage management and deduplication system designed to
 │   Storage    │     API      │   Storage    │        │
 ├──────────────┴──────────────┴──────────────┴────────┤
 │                  Database Layer                      │
-│                     (redb)                          │
+│                    (SQLite)                         │
 ├─────────────────────────────────────────────────────┤
 │              Supporting Services                     │
 │     (Config, Logging, Profiling, Content Type)      │
@@ -73,30 +73,12 @@ pub struct StorageStrategyContext {
 
 ### 3. Database Layer (`db/mod.rs`)
 
-#### redb Integration
-- **Purpose**: Persistent storage for file metadata and hashes
-- **Design**: Key-value store with bucket abstraction
-- **Operations**:
-  - `put`: Store file metadata
-  - `get`: Retrieve file metadata
-  - `scan`: Iterate over entries
-  - `scan_prefix`: Search by key prefix
-
-#### Data Model
-```rust
-// File entry stored in database
-{
-    key: "path/to/file.jpg",
-    value: {
-        hash: "blake3_hash_value",
-        size: 1024000,
-        modified: "2024-01-01T00:00:00Z",
-        content_type: "image/jpeg",
-        storage: "local",
-        metadata: {...}
-    }
-}
-```
+#### SQLite index (`rusqlite`, bundled)
+- **Purpose**: Rebuildable cache of file metadata and digests (`docs/index-store-options-2026.md` §3)
+- **Schema** (`db/schema.sql`): `sources` (one per bucket), `scans` (one per scan run, with its root), `files` (raw path bytes, size, mtime, `seen_scan`), `hashes` (`algo`, digest; several per file). `ON DELETE CASCADE` from sources to files to hashes.
+- **Versioning**: `PRAGMA application_id` + `user_version`; a mismatch (or an old redb file) fails with "Index format changed: ... delete <path> and rescan".
+- **Writes**: one connection per process; a scan writes through `ScanWriter`, which commits in batches and, when the scan completes, deletes the rows under its root that it did not see (`seen_scan` pruning).
+- **Reads**: `stats` and `dedupe` open the file read-only (never created). Duplicate groups are `GROUP BY algo, digest, size HAVING count(*) > 1`, scoped to one bucket.
 
 ### 4. Content Analysis (`content/mod.rs`)
 - **MIME Type Detection**: Using `infer` crate for magic byte detection

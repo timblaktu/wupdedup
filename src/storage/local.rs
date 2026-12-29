@@ -10,7 +10,7 @@ use walkdir::{DirEntry, WalkDir};
 
 use crate::config::LocalConfig;
 use crate::content;
-use crate::db::FileMetadata;
+use crate::db::{FileRow, path_bytes};
 use crate::storage::{StorageStrategy, StorageStrategyContext};
 
 pub struct LocalStrategy {
@@ -79,9 +79,13 @@ impl StorageStrategy for LocalStrategy {
         })?;
         info!("Scanning local tree at: {:?}", root);
 
-        if let Some(bucket) = &context.bucket {
-            Self::check_overlap(&root, bucket)?;
-        }
+        let writer = match &context.bucket {
+            Some(bucket) => {
+                Self::check_overlap(&root, bucket)?;
+                Some(bucket.begin_scan(Some(&root))?)
+            }
+            None => None,
+        };
 
         // Collect regular files only. With follow_links(false) the entry's
         // file type comes from lstat, so symlinks, sockets, FIFOs and device
@@ -123,22 +127,18 @@ impl StorageStrategy for LocalStrategy {
             })
             .collect();
 
-        // Store results in database if bucket is available
-        if let Some(bucket) = &context.bucket {
-            bucket.add_scan_root(&root)?;
+        // Store results in batched transactions; finishing the scan removes
+        // index rows under this root for files that are gone.
+        if let Some(mut writer) = writer {
             for info in &file_infos {
-                let key = info.path.to_string_lossy();
-                let value = serde_json::to_vec(&info)?;
-
-                // Create metadata for indexing
-                let metadata = FileMetadata {
-                    hash: Some(info.hash.clone()),
-                    size: Some(info.size),
-                    file_type: Some(info.file_type.clone()),
-                };
-
-                // Use indexed put operation
-                bucket.put_with_indexes(&key, &value, Some(metadata))?;
+                writer.put(info.to_row())?;
+            }
+            let summary = writer.finish()?;
+            if summary.pruned > 0 {
+                info!(
+                    "Removed {} index entries for files no longer under {:?}",
+                    summary.pruned, root
+                );
             }
         }
 
@@ -167,7 +167,36 @@ pub struct FileInfo {
     pub modified: jiff::Timestamp,
 }
 
+/// Digest algorithm name used for `FileInfo::hash` in the index.
+pub const HASH_ALGO: &str = "blake3";
+
 impl FileInfo {
+    /// Index row for this record.
+    pub fn to_row(&self) -> FileRow {
+        let mut row =
+            FileRow::new(path_bytes(&self.path), self.size).with_hash(HASH_ALGO, &self.hash);
+        row.mtime_ns = i64::try_from(self.modified.as_nanosecond()).ok();
+        row.mime = Some(self.file_type.clone());
+        row
+    }
+
+    /// Record from an index row written by a local scan (BLAKE3 + mtime).
+    pub fn from_row(row: &FileRow) -> Result<Self> {
+        let hash = row
+            .hash(HASH_ALGO)
+            .with_context(|| format!("no {HASH_ALGO} digest for {}", row.key()))?;
+        let mtime_ns = row
+            .mtime_ns
+            .with_context(|| format!("no mtime for {}", row.key()))?;
+        Ok(FileInfo {
+            path: row.path_buf(),
+            size: row.size,
+            file_type: row.mime.clone().unwrap_or_default(),
+            hash: hash.to_string(),
+            modified: jiff::Timestamp::from_nanosecond(i128::from(mtime_ns))?,
+        })
+    }
+
     /// Index record for the file at `path` as it is on disk right now.
     /// Size and mtime come from lstat, so a symlink is described as itself.
     pub fn from_path(path: &Path) -> Result<Self> {
@@ -237,5 +266,47 @@ mod tests {
         let file_info: FileInfo = serde_json::from_str(json_str).unwrap();
         assert_eq!(file_info.modified.as_second(), 1_759_220_142);
         assert_eq!(file_info.modified.subsec_nanosecond(), 123_456_789);
+    }
+
+    #[tokio::test]
+    async fn test_rescan_removes_deleted_files_and_round_trips_records() {
+        use crate::db::DB;
+        use crate::storage::StorageStrategyContext;
+        use std::sync::Arc;
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("tree");
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("a.txt"), "same").unwrap();
+        fs::write(root.join("b.txt"), "same").unwrap();
+        let db = DB::open_in_memory().unwrap();
+
+        let scan = |db: &DB| {
+            let strategy = Arc::new(LocalStrategy::new(LocalConfig {
+                root_path: root.clone(),
+            }));
+            let mut ctx = StorageStrategyContext::new(strategy, "local".to_string());
+            ctx.set_bucket(db.bucket("local").unwrap());
+            ctx
+        };
+
+        scan(&db).scan_tree().await.unwrap();
+        let bucket = db.bucket("local").unwrap();
+        let groups = bucket.duplicate_groups().unwrap();
+        assert_eq!(groups.len(), 1);
+        // The record rebuilt from the index matches the file on disk.
+        let canon = fs::canonicalize(root.join("a.txt")).unwrap();
+        let rebuilt = FileInfo::from_row(&groups[0].files[0]).unwrap();
+        let fresh = FileInfo::from_path(&canon).unwrap();
+        assert_eq!(rebuilt.path, fresh.path);
+        assert_eq!(rebuilt.hash, fresh.hash);
+        assert_eq!(rebuilt.size, fresh.size);
+        assert_eq!(rebuilt.modified, fresh.modified);
+
+        // b.txt is deleted: the rescan drops its stale index row.
+        fs::remove_file(root.join("b.txt")).unwrap();
+        scan(&db).scan_tree().await.unwrap();
+        assert_eq!(bucket.count().unwrap(), 1);
+        assert!(bucket.duplicate_groups().unwrap().is_empty());
     }
 }

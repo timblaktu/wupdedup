@@ -1,0 +1,48 @@
+-- wupdedup index schema. The index is a rebuildable cache: any change here
+-- bumps SCHEMA_VERSION in mod.rs, and old files are refused with a
+-- "delete and rescan" message instead of being migrated.
+--
+-- Kept inside the SQL subset Turso supports (no WITHOUT ROWID, no
+-- extensions) so a later move to a pure-Rust engine stays cheap.
+
+-- One row per user-facing bucket ("local", "smugmug", ...).
+CREATE TABLE sources (
+  id        INTEGER PRIMARY KEY,
+  name      TEXT NOT NULL UNIQUE,
+  last_scan INTEGER                       -- id of the last complete scan
+) STRICT;
+
+-- One row per scan run of a source. root is the canonical scan root
+-- (raw path bytes) or NULL when the scan covers the whole source.
+CREATE TABLE scans (
+  id          INTEGER PRIMARY KEY,
+  source_id   INTEGER NOT NULL REFERENCES sources(id) ON DELETE CASCADE,
+  root        BLOB,
+  started_at  TEXT NOT NULL,
+  finished_at TEXT,
+  status      TEXT NOT NULL               -- 'running' | 'complete' | 'aborted'
+) STRICT;
+CREATE INDEX scans_source ON scans(source_id);
+
+CREATE TABLE files (
+  id        INTEGER PRIMARY KEY,
+  source_id INTEGER NOT NULL REFERENCES sources(id) ON DELETE CASCADE,
+  path      BLOB NOT NULL,                -- raw OsStr bytes, or a remote object key
+  size      INTEGER NOT NULL,
+  mtime_ns  INTEGER,
+  dev       INTEGER,
+  inode     INTEGER,
+  mime      TEXT,
+  seen_scan INTEGER NOT NULL,             -- last scan that saw it (pruning)
+  UNIQUE (source_id, path)
+) STRICT;
+CREATE INDEX files_size ON files(size);
+
+-- Rowid table on purpose: Turso rejects indexes on WITHOUT ROWID tables.
+CREATE TABLE hashes (
+  file_id INTEGER NOT NULL REFERENCES files(id) ON DELETE CASCADE,
+  algo    TEXT NOT NULL,                  -- 'blake3' | 'md5' | ...
+  value   BLOB NOT NULL,                  -- lowercase hex digest as bytes
+  PRIMARY KEY (file_id, algo)
+) STRICT;
+CREATE INDEX hashes_value ON hashes(algo, value);

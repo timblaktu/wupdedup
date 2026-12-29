@@ -167,8 +167,8 @@
             just # Command runner (if using justfile)
             direnv # Automatic environment loading
 
-            # Optional: Database tools (for redb inspection)
-            sqlite # In case you need DB compatibility tools
+            # sqlite3 CLI for inspecting the index (the app links its own bundled SQLite)
+            sqlite
           ];
 
           # Development environment variables

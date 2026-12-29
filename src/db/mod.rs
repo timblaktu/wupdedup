@@ -1,89 +1,367 @@
-use anyhow::{Context, Result};
-use redb::{Database, ReadableTable, ReadableTableMetadata, TableDefinition};
-use std::collections::HashMap;
-use std::path::Path;
-use std::sync::Arc;
+//! SQLite index of scanned files.
+//!
+//! The index is a rebuildable cache: a file written by a different schema
+//! version is refused with a "delete and rescan" message instead of being
+//! migrated. Layout and rationale: `docs/index-store-options-2026.md` §3.
+//!
+//! One `DB` owns one connection behind a mutex, so there is exactly one
+//! writer per process. Scans write through a [`ScanWriter`], which commits
+//! rows in batches and prunes rows the scan did not see when it finishes.
+//! `stats` and `dedupe` open the file with [`Mode::ReadOnly`], which never
+//! creates or modifies it.
+
+use anyhow::{Context, Result, anyhow, bail};
+use rusqlite::{Connection, ErrorCode, OpenFlags, OptionalExtension, params};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
 use tracing::{debug, info};
 
-// Define index tables for common query patterns using regular tables with composite keys
-const HASH_INDEX: TableDefinition<&str, &str> = TableDefinition::new("idx_hash");
-const SIZE_INDEX: TableDefinition<&str, &str> = TableDefinition::new("idx_size");
-const TYPE_INDEX: TableDefinition<&str, &str> = TableDefinition::new("idx_type");
-// Canonical scan roots per bucket, keyed "bucket:root" with the root as value
-const SCAN_ROOTS: TableDefinition<&str, &str> = TableDefinition::new("scan_roots");
+mod query;
+mod writer;
 
-// Metadata for indexing
-#[derive(Debug, Clone)]
-pub struct FileMetadata {
-    pub hash: Option<String>,
-    pub size: Option<u64>,
-    pub file_type: Option<String>,
+#[cfg(test)]
+mod tests;
+
+#[allow(unused_imports)] // used by the library API and tests, not by main.rs
+pub use query::DuplicateGroup;
+#[allow(unused_imports)] // used by the library API and tests, not by main.rs
+pub use writer::{ScanSummary, ScanWriter};
+
+/// `PRAGMA application_id` of a wupdedup index: ASCII "wupd".
+pub const APPLICATION_ID: i32 = 0x7775_7064;
+/// `PRAGMA user_version`; bump on any change to `schema.sql`.
+pub const SCHEMA_VERSION: i32 = 1;
+
+const SCHEMA: &str = include_str!("schema.sql");
+
+/// How to open the index file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mode {
+    /// Create the file and schema if missing; the only mode that writes.
+    ReadWrite,
+    /// Open an existing index without creating or modifying it.
+    ReadOnly,
+}
+
+/// One indexed file (or remote object) of a source.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FileRow {
+    /// Raw path bytes (`OsStr` bytes on Unix) or a remote object key.
+    pub path: Vec<u8>,
+    pub size: u64,
+    /// Modification time in nanoseconds since the Unix epoch.
+    pub mtime_ns: Option<i64>,
+    pub dev: Option<u64>,
+    pub inode: Option<u64>,
+    pub mime: Option<String>,
+    /// `(algo, lowercase hex digest)` pairs, at most one per algo.
+    pub hashes: Vec<(String, String)>,
+}
+
+impl FileRow {
+    pub fn new(path: impl Into<Vec<u8>>, size: u64) -> Self {
+        Self {
+            path: path.into(),
+            size,
+            ..Self::default()
+        }
+    }
+
+    /// Builder: add a digest for `algo`.
+    pub fn with_hash(mut self, algo: &str, value: &str) -> Self {
+        self.hashes.push((algo.to_string(), value.to_string()));
+        self
+    }
+
+    /// The digest recorded for `algo`, if any.
+    pub fn hash(&self, algo: &str) -> Option<&str> {
+        self.hashes
+            .iter()
+            .find(|(a, _)| a == algo)
+            .map(|(_, v)| v.as_str())
+    }
+
+    /// The path as text (lossy for non-UTF-8 paths), for display and lookups.
+    pub fn key(&self) -> String {
+        String::from_utf8_lossy(&self.path).into_owned()
+    }
+
+    /// The path as a local filesystem path.
+    pub fn path_buf(&self) -> PathBuf {
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            PathBuf::from(std::ffi::OsStr::from_bytes(&self.path))
+        }
+        #[cfg(not(unix))]
+        {
+            PathBuf::from(self.key())
+        }
+    }
+}
+
+/// Raw bytes of a local path, as stored in `files.path` and `scans.root`.
+pub fn path_bytes(path: &Path) -> Vec<u8> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        path.as_os_str().as_bytes().to_vec()
+    }
+    #[cfg(not(unix))]
+    {
+        path.to_string_lossy().into_owned().into_bytes()
+    }
+}
+
+type Shared = Arc<Mutex<Connection>>;
+
+fn lock(conn: &Shared) -> Result<MutexGuard<'_, Connection>> {
+    conn.lock()
+        .map_err(|_| anyhow!("index connection mutex poisoned"))
+}
+
+fn format_changed(path: &str, detail: &str) -> anyhow::Error {
+    anyhow!(
+        "Index format changed: {path} {detail}. The index is a cache: delete {path} and rescan."
+    )
+}
+
+fn now_text() -> String {
+    jiff::Timestamp::now().to_string()
 }
 
 pub struct DB {
-    database: Arc<Database>,
+    conn: Shared,
+    mode: Mode,
 }
 
 impl DB {
+    /// Open (or create) the index read-write.
     pub fn init(dbfile: &str) -> Result<Self> {
-        Self::open(dbfile)
+        Self::open(dbfile, Mode::ReadWrite)
     }
 
-    pub fn open<P: AsRef<Path>>(path: P) -> Result<Self> {
+    pub fn open<P: AsRef<Path>>(path: P, mode: Mode) -> Result<Self> {
         let path = path.as_ref();
-        debug!("Opening redb database at {:?}", path);
+        let shown = path.display().to_string();
+        debug!("Opening SQLite index at {:?} ({:?})", path, mode);
 
-        let database = Database::create(path)
-            .with_context(|| format!("Failed to open database at {:?}", path))?;
+        let conn = match mode {
+            Mode::ReadWrite => Connection::open(path)
+                .with_context(|| format!("Failed to open index at {shown}"))?,
+            Mode::ReadOnly => {
+                if !path.exists() {
+                    bail!("No index at {shown}: run `wupdedup scan` first");
+                }
+                Connection::open_with_flags(
+                    path,
+                    OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+                )
+                .with_context(|| format!("Failed to open index at {shown} read-only"))?
+            }
+        };
+        Self::setup(conn, &shown, mode)
+    }
 
-        // Initialize index tables
-        let write_txn = database.begin_write()?;
-        {
-            // Create index tables if they don't exist
-            let _hash_idx = write_txn.open_table(HASH_INDEX)?;
-            let _size_idx = write_txn.open_table(SIZE_INDEX)?;
-            let _type_idx = write_txn.open_table(TYPE_INDEX)?;
-            let _scan_roots = write_txn.open_table(SCAN_ROOTS)?;
+    /// A private in-memory index (tests and benchmarks).
+    #[allow(dead_code)] // library API; unused by main.rs
+    pub fn open_in_memory() -> Result<Self> {
+        Self::setup(Connection::open_in_memory()?, ":memory:", Mode::ReadWrite)
+    }
+
+    fn setup(conn: Connection, shown: &str, mode: Mode) -> Result<Self> {
+        conn.busy_timeout(Duration::from_secs(5))?;
+
+        let header = conn
+            .query_row(
+                "SELECT application_id, user_version, \
+                 (SELECT count(*) FROM sqlite_schema) \
+                 FROM pragma_application_id, pragma_user_version",
+                [],
+                |r| {
+                    Ok((
+                        r.get::<_, i32>(0)?,
+                        r.get::<_, i32>(1)?,
+                        r.get::<_, i64>(2)?,
+                    ))
+                },
+            )
+            .map_err(|e| match e.sqlite_error_code() {
+                Some(ErrorCode::NotADatabase) => format_changed(
+                    shown,
+                    "is not a SQLite index (older wupdedup versions used redb)",
+                ),
+                _ => anyhow::Error::new(e).context(format!("Failed to read index {shown}")),
+            })?;
+
+        match header {
+            (0, 0, 0) => match mode {
+                Mode::ReadOnly => bail!("Index {shown} is empty: run `wupdedup scan` first"),
+                Mode::ReadWrite => {
+                    // WAL must be chosen outside a transaction.
+                    conn.pragma_update(None, "journal_mode", "WAL")?;
+                    conn.execute_batch(&format!(
+                        "BEGIN;\n{SCHEMA}\nPRAGMA application_id = {APPLICATION_ID};\n\
+                         PRAGMA user_version = {SCHEMA_VERSION};\nCOMMIT;"
+                    ))
+                    .with_context(|| format!("Failed to create schema in {shown}"))?;
+                    info!("Created index schema v{} at {}", SCHEMA_VERSION, shown);
+                }
+            },
+            (APPLICATION_ID, SCHEMA_VERSION, _) => {}
+            (APPLICATION_ID, version, _) => {
+                return Err(format_changed(
+                    shown,
+                    &format!("has schema version {version}, this wupdedup needs {SCHEMA_VERSION}"),
+                ));
+            }
+            (app_id, _, _) => {
+                return Err(format_changed(
+                    shown,
+                    &format!("is not a wupdedup index (application_id {app_id:#x})"),
+                ));
+            }
         }
-        write_txn.commit()?;
 
-        info!("Database opened successfully with indexes at {:?}", path);
+        if mode == Mode::ReadWrite {
+            conn.pragma_update(None, "journal_mode", "WAL")?;
+            conn.pragma_update(None, "synchronous", "NORMAL")?;
+        }
+        conn.pragma_update(None, "foreign_keys", "ON")?;
+
         Ok(Self {
-            database: Arc::new(database),
+            conn: Arc::new(Mutex::new(conn)),
+            mode,
         })
     }
 
+    /// Handle for the source called `name`. Read-write: created if missing.
+    /// Read-only: a missing source yields an empty bucket.
     pub fn bucket(&self, name: &str) -> Result<Bucket> {
-        debug!("Creating bucket if it doesn't exist: {}", name);
-
-        // Create a table definition for this bucket
-        // Using &str for both key and value types for simplicity
-        let table_def: TableDefinition<&str, &[u8]> = TableDefinition::new(name);
-
-        // Ensure the table exists
-        let write_txn = self.database.begin_write()?;
-        {
-            let _table = write_txn.open_table(table_def)?;
+        let conn = lock(&self.conn)?;
+        if self.mode == Mode::ReadWrite {
+            conn.execute(
+                "INSERT INTO sources (name) VALUES (?1) ON CONFLICT (name) DO NOTHING",
+                [name],
+            )?;
         }
-        write_txn.commit()?;
-
-        debug!("Bucket '{}' ready", name);
+        let source_id = conn
+            .query_row("SELECT id FROM sources WHERE name = ?1", [name], |r| {
+                r.get(0)
+            })
+            .optional()?;
+        drop(conn);
         Ok(Bucket {
-            database: self.database.clone(),
+            conn: self.conn.clone(),
             name: name.to_string(),
+            source_id,
         })
+    }
+
+    /// Names of all sources in the index, sorted.
+    pub fn source_names(&self) -> Result<Vec<String>> {
+        let conn = lock(&self.conn)?;
+        let mut stmt = conn.prepare("SELECT name FROM sources ORDER BY name")?;
+        let names = stmt
+            .query_map([], |r| r.get(0))?
+            .collect::<rusqlite::Result<Vec<String>>>()?;
+        Ok(names)
     }
 
     pub fn close(self) -> Result<()> {
-        // redb automatically handles closing when dropped
+        // The connection closes (and checkpoints the WAL) when dropped.
         debug!("Database closed");
         Ok(())
     }
 }
 
+/// One source ("bucket") of the index.
 pub struct Bucket {
-    database: Arc<Database>,
+    conn: Shared,
     name: String,
+    /// None only for a source missing from a read-only index.
+    source_id: Option<i64>,
+}
+
+const FILE_COLUMNS: &str = "f.id, f.path, f.size, f.mtime_ns, f.dev, f.inode, f.mime";
+
+/// Rows of `files f` matching `filter` (SQL after WHERE), with their hashes.
+fn load_rows(conn: &Connection, filter: &str, args: impl rusqlite::Params) -> Result<Vec<FileRow>> {
+    let sql = format!("SELECT {FILE_COLUMNS} FROM files f WHERE {filter} ORDER BY f.path");
+    let mut stmt = conn.prepare_cached(&sql)?;
+    let rows = stmt
+        .query_map(args, |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                FileRow {
+                    path: r.get(1)?,
+                    size: r.get::<_, i64>(2)? as u64,
+                    mtime_ns: r.get(3)?,
+                    dev: r.get::<_, Option<i64>>(4)?.map(|v| v as u64),
+                    inode: r.get::<_, Option<i64>>(5)?.map(|v| v as u64),
+                    mime: r.get(6)?,
+                    hashes: Vec::new(),
+                },
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+
+    let mut hstmt =
+        conn.prepare_cached("SELECT algo, value FROM hashes WHERE file_id = ?1 ORDER BY algo")?;
+    let mut out = Vec::with_capacity(rows.len());
+    for (id, mut row) in rows {
+        let hashes = hstmt
+            .query_map([id], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, Vec<u8>>(1)?))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        for (algo, value) in hashes {
+            let value = String::from_utf8(value)
+                .map_err(|_| anyhow!("non-text digest for {algo} in index"))?;
+            row.hashes.push((algo, value));
+        }
+        out.push(row);
+    }
+    Ok(out)
+}
+
+/// Insert or update one file row and replace its hashes. Old digests are
+/// dropped, so a file whose content changed never stays in an old group.
+fn upsert_file(conn: &Connection, source_id: i64, seen_scan: i64, row: &FileRow) -> Result<()> {
+    let size = i64::try_from(row.size).context("file size exceeds the index range")?;
+    let file_id: i64 = conn
+        .prepare_cached(
+            "INSERT INTO files (source_id, path, size, mtime_ns, dev, inode, mime, seen_scan) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8) \
+             ON CONFLICT (source_id, path) DO UPDATE SET \
+               size = excluded.size, mtime_ns = excluded.mtime_ns, dev = excluded.dev, \
+               inode = excluded.inode, mime = excluded.mime, seen_scan = excluded.seen_scan \
+             RETURNING id",
+        )?
+        .query_row(
+            params![
+                source_id,
+                row.path,
+                size,
+                row.mtime_ns,
+                row.dev.map(|v| v as i64),
+                row.inode.map(|v| v as i64),
+                row.mime,
+                seen_scan
+            ],
+            |r| r.get(0),
+        )?;
+    conn.prepare_cached("DELETE FROM hashes WHERE file_id = ?1")?
+        .execute([file_id])?;
+    let mut ins = conn.prepare_cached(
+        "INSERT INTO hashes (file_id, algo, value) VALUES (?1, ?2, ?3) \
+         ON CONFLICT (file_id, algo) DO UPDATE SET value = excluded.value",
+    )?;
+    for (algo, value) in &row.hashes {
+        ins.execute(params![file_id, algo, value.as_bytes()])?;
+    }
+    Ok(())
 }
 
 impl Bucket {
@@ -91,601 +369,96 @@ impl Bucket {
         &self.name
     }
 
-    /// Scan roots recorded for this bucket.
-    pub fn scan_roots(&self) -> Result<Vec<std::path::PathBuf>> {
-        let read_txn = self.database.begin_read()?;
-        let table = read_txn.open_table(SCAN_ROOTS)?;
-        let prefix = format!("{}:", self.name);
-        let mut roots = Vec::new();
-        for item in table.range(prefix.as_str()..)? {
-            let (key, root) = item?;
-            if !key.value().starts_with(&prefix) {
-                break;
-            }
-            roots.push(std::path::PathBuf::from(root.value()));
-        }
-        Ok(roots)
+    fn require_source(&self) -> Result<i64> {
+        self.source_id
+            .ok_or_else(|| anyhow!("source '{}' is not in the read-only index", self.name))
     }
 
-    /// Record a scan root for this bucket (idempotent).
-    pub fn add_scan_root(&self, root: &Path) -> Result<()> {
-        let root = root.to_string_lossy();
-        let key = format!("{}:{}", self.name, root);
-        let write_txn = self.database.begin_write()?;
-        {
-            let mut table = write_txn.open_table(SCAN_ROOTS)?;
-            table.insert(key.as_str(), root.as_ref())?;
-        }
-        write_txn.commit()?;
+    /// Distinct scan roots recorded for this bucket.
+    pub fn scan_roots(&self) -> Result<Vec<PathBuf>> {
+        let conn = lock(&self.conn)?;
+        let mut stmt = conn.prepare_cached(
+            "SELECT DISTINCT root FROM scans WHERE source_id = ?1 AND root IS NOT NULL \
+             ORDER BY root",
+        )?;
+        let roots = stmt
+            .query_map([self.source_id], |r| r.get::<_, Vec<u8>>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(roots
+            .into_iter()
+            .map(|p| FileRow::new(p, 0).path_buf())
+            .collect())
+    }
+
+    /// Start a scan of `root` (None: the whole source). Rows written through
+    /// the returned writer are committed in batches; `finish` removes this
+    /// source's rows under `root` that the scan did not see.
+    pub fn begin_scan(&self, root: Option<&Path>) -> Result<ScanWriter> {
+        ScanWriter::begin(
+            self.conn.clone(),
+            self.require_source()?,
+            root.map(path_bytes),
+        )
+    }
+
+    /// Write one row in its own transaction, outside any scan. The row counts
+    /// as seen by the source's last complete scan, so the next complete scan
+    /// covering it removes it unless it sees the file again.
+    #[allow(dead_code)] // library API (tests, future sources); main.rs scans via begin_scan
+    pub fn put(&self, row: &FileRow) -> Result<()> {
+        let source_id = self.require_source()?;
+        let mut conn = lock(&self.conn)?;
+        let tx = conn.transaction()?;
+        let last: Option<i64> = tx.query_row(
+            "SELECT last_scan FROM sources WHERE id = ?1",
+            [source_id],
+            |r| r.get(0),
+        )?;
+        upsert_file(&tx, source_id, last.unwrap_or(0), row)?;
+        tx.commit()?;
         Ok(())
     }
 
-    #[allow(dead_code)] // Public API - will be used by future storage backends
-    pub fn put(&self, key: &str, value: &[u8]) -> Result<()> {
-        self.put_with_indexes(key, value, None)
+    /// The row stored under `key` (a path as text).
+    #[allow(dead_code)] // library API; unused by main.rs
+    pub fn get(&self, key: &str) -> Result<Option<FileRow>> {
+        self.get_path(key.as_bytes())
     }
 
-    // Enhanced put that updates indexes
-    pub fn put_with_indexes(
-        &self,
-        key: &str,
-        value: &[u8],
-        metadata: Option<FileMetadata>,
-    ) -> Result<()> {
-        let table_def: TableDefinition<&str, &[u8]> = TableDefinition::new(&self.name);
-        let write_txn = self.database.begin_write()?;
-        {
-            let mut table = write_txn.open_table(table_def)?;
-            table.insert(key, value)?;
-
-            // Update indexes if metadata is provided
-            if let Some(meta) = metadata {
-                // Update hash index with composite key: "hash:key"
-                if let Some(hash) = meta.hash {
-                    let mut hash_idx = write_txn.open_table(HASH_INDEX)?;
-                    let composite_key = format!("{}:{}", hash, key);
-                    hash_idx.insert(composite_key.as_str(), key)?;
-                }
-
-                // Update size index with composite key: "size:key"
-                if let Some(size) = meta.size {
-                    let mut size_idx = write_txn.open_table(SIZE_INDEX)?;
-                    let composite_key = format!("{}:{}", size, key);
-                    size_idx.insert(composite_key.as_str(), key)?;
-                }
-
-                // Update type index with composite key: "type:key"
-                if let Some(file_type) = meta.file_type {
-                    let mut type_idx = write_txn.open_table(TYPE_INDEX)?;
-                    let composite_key = format!("{}:{}", file_type, key);
-                    type_idx.insert(composite_key.as_str(), key)?;
-                }
-            }
-        }
-        write_txn.commit()?;
-        Ok(())
+    /// The row stored under the raw path bytes `path`.
+    #[allow(dead_code)] // library API; unused by main.rs
+    pub fn get_path(&self, path: &[u8]) -> Result<Option<FileRow>> {
+        let conn = lock(&self.conn)?;
+        Ok(load_rows(
+            &conn,
+            "f.source_id = ?1 AND f.path = ?2",
+            params![self.source_id, path],
+        )?
+        .pop())
     }
 
-    #[allow(dead_code)]
-    pub fn get(&self, key: &str) -> Result<Option<Vec<u8>>> {
-        let table_def: TableDefinition<&str, &[u8]> = TableDefinition::new(&self.name);
-        let read_txn = self.database.begin_read()?;
-        let table = read_txn.open_table(table_def)?;
-
-        match table.get(key)? {
-            Some(value) => Ok(Some(value.value().to_vec())),
-            None => Ok(None),
-        }
-    }
-
-    #[allow(dead_code)]
+    #[allow(dead_code)] // library API; unused by main.rs
     pub fn delete(&self, key: &str) -> Result<()> {
-        let table_def: TableDefinition<&str, &[u8]> = TableDefinition::new(&self.name);
-        let write_txn = self.database.begin_write()?;
-        {
-            let mut table = write_txn.open_table(table_def)?;
-            table.remove(key)?;
-        }
-        write_txn.commit()?;
+        let conn = lock(&self.conn)?;
+        conn.execute(
+            "DELETE FROM files WHERE source_id = ?1 AND path = ?2",
+            params![self.source_id, key.as_bytes()],
+        )?;
         Ok(())
-    }
-
-    #[allow(dead_code)]
-    pub fn exists(&self, key: &str) -> Result<bool> {
-        let table_def: TableDefinition<&str, &[u8]> = TableDefinition::new(&self.name);
-        let read_txn = self.database.begin_read()?;
-        let table = read_txn.open_table(table_def)?;
-        Ok(table.get(key)?.is_some())
-    }
-
-    #[allow(dead_code)]
-    pub fn scan_prefix(&self, prefix: &str) -> Result<Vec<(String, Vec<u8>)>> {
-        let table_def: TableDefinition<&str, &[u8]> = TableDefinition::new(&self.name);
-        let read_txn = self.database.begin_read()?;
-        let table = read_txn.open_table(table_def)?;
-
-        let mut results = Vec::new();
-        for item in table.iter()? {
-            let (key, value) = item?;
-            let key_str = key.value();
-            if key_str.starts_with(prefix) {
-                results.push((key_str.to_string(), value.value().to_vec()));
-            }
-        }
-
-        Ok(results)
     }
 
     pub fn count(&self) -> Result<usize> {
-        let table_def: TableDefinition<&str, &[u8]> = TableDefinition::new(&self.name);
-        let read_txn = self.database.begin_read()?;
-        let table = read_txn.open_table(table_def)?;
-        Ok(table.len()? as usize)
+        let conn = lock(&self.conn)?;
+        let n: i64 = conn
+            .prepare_cached("SELECT count(*) FROM files WHERE source_id = ?1")?
+            .query_row([self.source_id], |r| r.get(0))?;
+        Ok(n as usize)
     }
 
-    // Query by hash using index
-    #[allow(dead_code)] // Advanced querying API - planned for future use
-    pub fn find_by_hash(&self, hash: &str) -> Result<Vec<(String, Vec<u8>)>> {
-        let table_def: TableDefinition<&str, &[u8]> = TableDefinition::new(&self.name);
-        let read_txn = self.database.begin_read()?;
-        let table = read_txn.open_table(table_def)?;
-        let hash_idx = read_txn.open_table(HASH_INDEX)?;
-
-        let mut results = Vec::new();
-        let prefix = format!("{}:", hash);
-
-        // Scan index for all entries with this hash prefix
-        for item in hash_idx.range(prefix.as_str()..)? {
-            let (composite_key, key) = item?;
-            if !composite_key.value().starts_with(&prefix) {
-                break; // No more entries with this prefix
-            }
-
-            if let Some(value) = table.get(key.value())? {
-                results.push((key.value().to_string(), value.value().to_vec()));
-            }
-        }
-
-        Ok(results)
-    }
-
-    // Query by size using index
-    #[allow(dead_code)] // Advanced querying API - planned for future use
-    pub fn find_by_size(&self, size: u64) -> Result<Vec<(String, Vec<u8>)>> {
-        let table_def: TableDefinition<&str, &[u8]> = TableDefinition::new(&self.name);
-        let read_txn = self.database.begin_read()?;
-        let table = read_txn.open_table(table_def)?;
-        let size_idx = read_txn.open_table(SIZE_INDEX)?;
-
-        let mut results = Vec::new();
-        let prefix = format!("{}:", size);
-
-        // Scan index for all entries with this size prefix
-        for item in size_idx.range(prefix.as_str()..)? {
-            let (composite_key, key) = item?;
-            if !composite_key.value().starts_with(&prefix) {
-                break; // No more entries with this prefix
-            }
-
-            if let Some(value) = table.get(key.value())? {
-                results.push((key.value().to_string(), value.value().to_vec()));
-            }
-        }
-
-        Ok(results)
-    }
-
-    // Query by file type using index
-    #[allow(dead_code)] // Advanced querying API - planned for future use
-    pub fn find_by_type(&self, file_type: &str) -> Result<Vec<(String, Vec<u8>)>> {
-        let table_def: TableDefinition<&str, &[u8]> = TableDefinition::new(&self.name);
-        let read_txn = self.database.begin_read()?;
-        let table = read_txn.open_table(table_def)?;
-        let type_idx = read_txn.open_table(TYPE_INDEX)?;
-
-        let mut results = Vec::new();
-        let prefix = format!("{}:", file_type);
-
-        // Scan index for all entries with this type prefix
-        for item in type_idx.range(prefix.as_str()..)? {
-            let (composite_key, key) = item?;
-            if !composite_key.value().starts_with(&prefix) {
-                break; // No more entries with this prefix
-            }
-
-            if let Some(value) = table.get(key.value())? {
-                results.push((key.value().to_string(), value.value().to_vec()));
-            }
-        }
-
-        Ok(results)
-    }
-
-    // Find duplicate files by hash, within this bucket only.
-    //
-    // The hash index is shared by all buckets, so entries whose key is not
-    // in this bucket's table are dropped: a local file and a SmugMug image
-    // with the same hash are not a duplicate group of either bucket, and a
-    // key from another bucket must never be acted on as a local path.
-    pub fn find_duplicates(&self) -> Result<HashMap<String, Vec<String>>> {
-        let table_def: TableDefinition<&str, &[u8]> = TableDefinition::new(&self.name);
-        let read_txn = self.database.begin_read()?;
-        let table = read_txn.open_table(table_def)?;
-        let hash_idx = read_txn.open_table(HASH_INDEX)?;
-
-        let mut hash_files: HashMap<String, Vec<String>> = HashMap::new();
-
-        // Iterate through all hash entries and group by hash
-        for item in hash_idx.iter()? {
-            let (composite_key, file_key) = item?;
-            let composite = composite_key.value();
-
-            // Extract hash from composite key "hash:key"
-            if let Some(colon_pos) = composite.find(':') {
-                if table.get(file_key.value())?.is_none() {
-                    continue;
-                }
-                let hash = &composite[..colon_pos];
-                hash_files
-                    .entry(hash.to_string())
-                    .or_default()
-                    .push(file_key.value().to_string());
-            }
-        }
-
-        // Filter to only include duplicates (more than 1 file)
-        let duplicates: HashMap<String, Vec<String>> = hash_files
-            .into_iter()
-            .filter(|(_, files)| files.len() > 1)
-            .collect();
-
-        Ok(duplicates)
-    }
-
-    #[allow(dead_code)]
-    pub fn all(&self) -> Result<Vec<(String, Vec<u8>)>> {
-        let table_def: TableDefinition<&str, &[u8]> = TableDefinition::new(&self.name);
-        let read_txn = self.database.begin_read()?;
-        let table = read_txn.open_table(table_def)?;
-
-        let mut results = Vec::new();
-        for item in table.iter()? {
-            let (key, value) = item?;
-            results.push((key.value().to_string(), value.value().to_vec()));
-        }
-
-        Ok(results)
-    }
-}
-
-// Scanner trait for iterating over database entries
-#[allow(dead_code)]
-pub trait Scanner {
-    fn scan<F>(&self, f: F) -> Result<()>
-    where
-        F: FnMut(&str, &[u8]) -> Result<()>;
-}
-
-impl Scanner for Bucket {
-    fn scan<F>(&self, mut f: F) -> Result<()>
-    where
-        F: FnMut(&str, &[u8]) -> Result<()>,
-    {
-        let table_def: TableDefinition<&str, &[u8]> = TableDefinition::new(&self.name);
-        let read_txn = self.database.begin_read()?;
-        let table = read_txn.open_table(table_def)?;
-
-        for item in table.iter()? {
-            let (key, value) = item?;
-            f(key.value(), value.value())?;
-        }
-
-        Ok(())
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use tempfile::TempDir;
-
-    #[test]
-    fn test_db_init() {
-        let temp_dir = TempDir::new().unwrap();
-        let db_path = temp_dir.path().join("test.db");
-        let _db = DB::init(db_path.to_str().unwrap()).unwrap();
-    }
-
-    #[test]
-    fn test_bucket_creation() {
-        let temp_dir = TempDir::new().unwrap();
-        let db_path = temp_dir.path().join("test.db");
-        let db = DB::init(db_path.to_str().unwrap()).unwrap();
-
-        let bucket = db.bucket("test_bucket").unwrap();
-        assert_eq!(bucket.name, "test_bucket");
-    }
-
-    #[test]
-    fn test_put_get_delete() {
-        let temp_dir = TempDir::new().unwrap();
-        let db_path = temp_dir.path().join("test.db");
-        let db = DB::init(db_path.to_str().unwrap()).unwrap();
-        let bucket = db.bucket("test_bucket").unwrap();
-
-        // Test put
-        bucket.put("key1", b"value1").unwrap();
-
-        // Test get
-        let value = bucket.get("key1").unwrap();
-        assert_eq!(value, Some(b"value1".to_vec()));
-
-        // Test get non-existent key
-        let missing = bucket.get("nonexistent").unwrap();
-        assert_eq!(missing, None);
-
-        // Test delete
-        bucket.delete("key1").unwrap();
-        let deleted = bucket.get("key1").unwrap();
-        assert_eq!(deleted, None);
-    }
-
-    #[test]
-    fn test_exists() {
-        let temp_dir = TempDir::new().unwrap();
-        let db_path = temp_dir.path().join("test.db");
-        let db = DB::init(db_path.to_str().unwrap()).unwrap();
-        let bucket = db.bucket("test_bucket").unwrap();
-
-        assert!(!bucket.exists("key1").unwrap());
-        bucket.put("key1", b"value1").unwrap();
-        assert!(bucket.exists("key1").unwrap());
-    }
-
-    #[test]
-    fn test_scan_prefix() {
-        let temp_dir = TempDir::new().unwrap();
-        let db_path = temp_dir.path().join("test.db");
-        let db = DB::init(db_path.to_str().unwrap()).unwrap();
-        let bucket = db.bucket("test_bucket").unwrap();
-
-        // Add keys with different prefixes
-        bucket.put("user:1", b"Alice").unwrap();
-        bucket.put("user:2", b"Bob").unwrap();
-        bucket.put("post:1", b"Hello").unwrap();
-
-        // Scan for user prefix
-        let users = bucket.scan_prefix("user:").unwrap();
-        assert_eq!(users.len(), 2);
-
-        // Scan for post prefix
-        let posts = bucket.scan_prefix("post:").unwrap();
-        assert_eq!(posts.len(), 1);
-    }
-
-    #[test]
-    fn test_find_duplicates_is_bucket_scoped() {
-        let temp_dir = TempDir::new().unwrap();
-        let db_path = temp_dir.path().join("test.db");
-        let db = DB::init(db_path.to_str().unwrap()).unwrap();
-        let local = db.bucket("local").unwrap();
-        let smugmug = db.bucket("smugmug").unwrap();
-
-        let meta = |hash: &str| FileMetadata {
-            hash: Some(hash.to_string()),
-            size: Some(1),
-            file_type: None,
-        };
-
-        // One local file and one SmugMug image share a hash: no group in
-        // either bucket.
-        local
-            .put_with_indexes("/data/a.jpg", b"{}", Some(meta("aaaa")))
-            .unwrap();
-        smugmug
-            .put_with_indexes("smugmug:album:1", b"{}", Some(meta("aaaa")))
-            .unwrap();
-        assert!(local.find_duplicates().unwrap().is_empty());
-        assert!(smugmug.find_duplicates().unwrap().is_empty());
-
-        // Two local files and one SmugMug image: the local group holds only
-        // the local keys.
-        local
-            .put_with_indexes("/data/b.jpg", b"{}", Some(meta("aaaa")))
-            .unwrap();
-        let dups = local.find_duplicates().unwrap();
-        assert_eq!(dups.len(), 1);
-        let mut keys = dups["aaaa"].clone();
-        keys.sort();
-        assert_eq!(keys, vec!["/data/a.jpg", "/data/b.jpg"]);
-        assert!(smugmug.find_duplicates().unwrap().is_empty());
-    }
-
-    #[test]
-    fn test_count() {
-        let temp_dir = TempDir::new().unwrap();
-        let db_path = temp_dir.path().join("test.db");
-        let db = DB::init(db_path.to_str().unwrap()).unwrap();
-        let bucket = db.bucket("test_bucket").unwrap();
-
-        assert_eq!(bucket.count().unwrap(), 0);
-
-        bucket.put("key1", b"value1").unwrap();
-        bucket.put("key2", b"value2").unwrap();
-        assert_eq!(bucket.count().unwrap(), 2);
-
-        bucket.delete("key1").unwrap();
-        assert_eq!(bucket.count().unwrap(), 1);
-    }
-
-    #[test]
-    fn test_scanner_trait() {
-        let temp_dir = TempDir::new().unwrap();
-        let db_path = temp_dir.path().join("test.db");
-        let db = DB::init(db_path.to_str().unwrap()).unwrap();
-        let bucket = db.bucket("test_bucket").unwrap();
-
-        // Add some data
-        bucket.put("a", b"1").unwrap();
-        bucket.put("b", b"2").unwrap();
-        bucket.put("c", b"3").unwrap();
-
-        // Use scanner to collect all keys
-        let mut keys = Vec::new();
-        bucket
-            .scan(|key, _value| {
-                keys.push(key.to_string());
-                Ok(())
-            })
-            .unwrap();
-
-        assert_eq!(keys.len(), 3);
-        assert!(keys.contains(&"a".to_string()));
-        assert!(keys.contains(&"b".to_string()));
-        assert!(keys.contains(&"c".to_string()));
-    }
-
-    #[test]
-    fn test_concurrent_access() {
-        use std::thread;
-
-        let temp_dir = TempDir::new().unwrap();
-        let db_path = temp_dir.path().join("test.db");
-        let db = Arc::new(DB::init(db_path.to_str().unwrap()).unwrap());
-
-        let mut handles = vec![];
-
-        // Spawn multiple threads writing to different buckets
-        for i in 0..5 {
-            let db_clone = Arc::clone(&db);
-            let handle = thread::spawn(move || {
-                let bucket = db_clone.bucket(&format!("bucket_{}", i)).unwrap();
-                for j in 0..10 {
-                    bucket
-                        .put(
-                            &format!("key_{}", j),
-                            format!("value_{}_{}", i, j).as_bytes(),
-                        )
-                        .unwrap();
-                }
-            });
-            handles.push(handle);
-        }
-
-        // Wait for all threads to complete
-        for handle in handles {
-            handle.join().unwrap();
-        }
-
-        // Verify data
-        for i in 0..5 {
-            let bucket = db.bucket(&format!("bucket_{}", i)).unwrap();
-            for j in 0..10 {
-                let value = bucket.get(&format!("key_{}", j)).unwrap();
-                assert_eq!(value, Some(format!("value_{}_{}", i, j).into_bytes()));
-            }
-        }
-    }
-
-    #[test]
-    fn test_indexed_operations() {
-        let temp_dir = TempDir::new().unwrap();
-        let db_path = temp_dir.path().join("test.db");
-        let db = DB::init(db_path.to_str().unwrap()).unwrap();
-        let bucket = db.bucket("test_bucket").unwrap();
-
-        // Add files with metadata
-        let metadata1 = FileMetadata {
-            hash: Some("hash123".to_string()),
-            size: Some(1024),
-            file_type: Some("image/jpeg".to_string()),
-        };
-        bucket
-            .put_with_indexes("file1.jpg", b"content1", Some(metadata1))
-            .unwrap();
-
-        let metadata2 = FileMetadata {
-            hash: Some("hash456".to_string()),
-            size: Some(2048),
-            file_type: Some("image/png".to_string()),
-        };
-        bucket
-            .put_with_indexes("file2.png", b"content2", Some(metadata2))
-            .unwrap();
-
-        let metadata3 = FileMetadata {
-            hash: Some("hash123".to_string()), // Duplicate hash
-            size: Some(1024),
-            file_type: Some("image/jpeg".to_string()),
-        };
-        bucket
-            .put_with_indexes("file3.jpg", b"content3", Some(metadata3))
-            .unwrap();
-
-        // Test find by hash
-        let by_hash = bucket.find_by_hash("hash123").unwrap();
-        assert_eq!(by_hash.len(), 2); // Should find 2 files with same hash
-
-        // Test find by size
-        let by_size = bucket.find_by_size(1024).unwrap();
-        assert_eq!(by_size.len(), 2); // Should find 2 files with size 1024
-
-        // Test find by type
-        let by_type = bucket.find_by_type("image/jpeg").unwrap();
-        assert_eq!(by_type.len(), 2); // Should find 2 JPEG files
-
-        // Test find duplicates
-        let duplicates = bucket.find_duplicates().unwrap();
-        assert_eq!(duplicates.len(), 1); // Should find 1 duplicate hash
-        assert_eq!(duplicates.get("hash123").unwrap().len(), 2); // With 2 files
-    }
-
-    #[test]
-    fn test_index_performance() {
-        use std::time::Instant;
-
-        let temp_dir = TempDir::new().unwrap();
-        let db_path = temp_dir.path().join("test.db");
-        let db = DB::init(db_path.to_str().unwrap()).unwrap();
-        let bucket = db.bucket("perf_bucket").unwrap();
-
-        // Add many files
-        for i in 0..1000 {
-            let metadata = FileMetadata {
-                hash: Some(format!("hash_{}", i % 100)), // 100 unique hashes
-                size: Some((i % 10) as u64 * 1024),
-                file_type: Some(
-                    if i % 2 == 0 {
-                        "image/jpeg"
-                    } else {
-                        "image/png"
-                    }
-                    .to_string(),
-                ),
-            };
-            bucket
-                .put_with_indexes(
-                    &format!("file_{}.jpg", i),
-                    format!("content_{}", i).as_bytes(),
-                    Some(metadata),
-                )
-                .unwrap();
-        }
-
-        // Measure indexed query performance
-        let start = Instant::now();
-        let results = bucket.find_by_hash("hash_50").unwrap();
-        let duration = start.elapsed();
-
-        assert_eq!(results.len(), 10); // Should find 10 files with hash_50
-        assert!(duration.as_millis() < 10); // Should be fast (< 10ms)
-
-        // Measure duplicate finding performance
-        let start = Instant::now();
-        let duplicates = bucket.find_duplicates().unwrap();
-        let duration = start.elapsed();
-
-        assert_eq!(duplicates.len(), 100); // Should find 100 duplicate groups
-        assert!(duration.as_millis() < 100); // Should be reasonably fast (< 100ms)
+    /// All rows of this bucket, sorted by path.
+    #[allow(dead_code)] // library API; unused by main.rs
+    pub fn all(&self) -> Result<Vec<FileRow>> {
+        let conn = lock(&self.conn)?;
+        load_rows(&conn, "f.source_id = ?1", [self.source_id])
     }
 }

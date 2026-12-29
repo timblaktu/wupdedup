@@ -52,17 +52,11 @@ async fn test_smugmug_mock_scan_integration() -> Result<()> {
     let all_items = bucket.all()?;
     assert!(!all_items.is_empty());
 
-    // Check that paths follow smugmug:// format
-    for (_key, value) in all_items.iter().take(1) {
-        let file_info: serde_json::Value = serde_json::from_slice(value)?;
-        assert!(
-            file_info["path"]
-                .as_str()
-                .unwrap()
-                .starts_with("smugmug://")
-        );
-        assert!(file_info["hash"].as_str().is_some());
-        assert!(file_info["size"].as_u64().unwrap() > 0);
+    // Rows are keyed by SmugMug album/image key and carry the MD5
+    for row in all_items.iter() {
+        assert!(row.key().starts_with("smugmug:"), "{}", row.key());
+        assert!(row.hash("md5").is_some_and(|h| !h.is_empty()));
+        assert!(row.size > 0);
     }
 
     Ok(())

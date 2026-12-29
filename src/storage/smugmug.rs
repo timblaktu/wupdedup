@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use tracing::{debug, info, warn};
 
 use crate::config::SmugMugConfig;
-use crate::db::FileMetadata;
+use crate::db::FileRow;
 use crate::storage::{StorageStrategy, StorageStrategyContext};
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -139,6 +139,14 @@ impl StorageStrategy for SmugMugStrategy {
         info!("Found {} SmugMug albums", albums.len());
         context.node_count = albums.len();
 
+        // One scan over the whole source: finishing it removes images that
+        // are no longer on SmugMug.
+        let mut writer = context
+            .bucket
+            .as_ref()
+            .map(|b| b.begin_scan(None))
+            .transpose()?;
+
         // Process each album
         let mut total_images = 0;
         for album in &albums {
@@ -151,36 +159,26 @@ impl StorageStrategy for SmugMugStrategy {
 
             debug!("Found {} images in album {}", images.len(), album.name);
 
-            // Store image metadata in the database
-            if let Some(ref bucket) = context.bucket {
+            // Store image metadata in the database. An image without an MD5
+            // gets no digest: a shared placeholder would put all of them in
+            // one duplicate group.
+            if let Some(writer) = writer.as_mut() {
                 for image in &images {
                     let key = format!("smugmug:{}:{}", album.id, image.id);
-                    let file_info = FileInfo {
-                        path: format!("{}/{}", album.url_path, image.filename),
-                        size: image.size.unwrap_or(0),
-                        hash: image.md5.clone().unwrap_or_default(),
-                        mime_type: "image/jpeg".to_string(), // Assume JPEG for now
-                        modified: image
-                            .last_updated
-                            .clone()
-                            .unwrap_or_else(|| "unknown".to_string()),
-                    };
-
-                    // Create metadata for indexing
-                    // An image without an MD5 is not hash-indexed: a shared
-                    // placeholder would put all of them in one duplicate group.
-                    let metadata = FileMetadata {
-                        hash: image.md5.clone(),
-                        size: Some(file_info.size),
-                        file_type: Some(file_info.mime_type.clone()),
-                    };
-
-                    let serialized = serde_json::to_vec(&file_info)?;
-                    bucket.put_with_indexes(&key, &serialized, Some(metadata))?;
+                    let mut row = FileRow::new(key, image.size.unwrap_or(0));
+                    row.mime = Some("image/jpeg".to_string()); // Assume JPEG for now
+                    if let Some(md5) = &image.md5 {
+                        row = row.with_hash("md5", md5);
+                    }
+                    writer.put(row)?;
                 }
             }
 
             total_images += images.len();
+        }
+
+        if let Some(writer) = writer {
+            writer.finish()?;
         }
 
         context.file_count = total_images;
@@ -196,16 +194,6 @@ impl StorageStrategy for SmugMugStrategy {
     fn name(&self) -> &str {
         "smugmug"
     }
-}
-
-// FileInfo struct for storing in database
-#[derive(Debug, Serialize, Deserialize)]
-struct FileInfo {
-    path: String,
-    size: u64,
-    hash: String,
-    mime_type: String,
-    modified: String,
 }
 
 #[cfg(test)]

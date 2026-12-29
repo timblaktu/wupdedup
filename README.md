@@ -7,7 +7,7 @@ A high-performance file deduplication and multicloud storage management tool wri
 - **Fast Scanning**: Parallel file scanning with Blake3 hashing for superior performance
 - **Automatic Deduplication**: Remove, move, archive, or symlink duplicate files with multiple strategies
 - **Multiple Storage Backends**: Support for local filesystem and SmugMug (more coming soon)
-- **Efficient Database**: Uses embedded redb for fast, reliable metadata storage
+- **Efficient Database**: Uses an embedded SQLite index (bundled, statically linked) for metadata storage
 - **Safe Operations**: Dry-run mode, file existence validation, and comprehensive error handling
 - **Cross-platform**: Works on Linux, macOS, and Windows
 
@@ -192,7 +192,7 @@ wupdedup/
 - **Strategy Pattern**: Storage backends (local, SmugMug, etc.) implement a common `StorageStrategy` trait
 - **Parallel Processing**: Uses rayon for CPU-bound operations (file hashing)
 - **Async I/O**: Uses tokio for I/O-bound operations (file system traversal)
-- **Embedded Database**: Uses redb for persistent metadata storage
+- **Embedded Database**: Uses SQLite for persistent metadata storage
 
 ### Key Components
 
@@ -203,7 +203,7 @@ wupdedup/
    - `mod.rs`: Strategy trait and context management
 
 2. **Database Layer** (`src/db/`)
-   - Embedded redb database for metadata storage
+   - Embedded SQLite index for metadata storage
    - Key-value store with buckets for different storage sources
    - Methods: `put()`, `get()`, `delete()`, `exists()`, `scan_prefix()`, `all()`, `count()`
 
@@ -450,7 +450,7 @@ direnv allow
 
 ### Core Dependencies
 - `tokio`: Async runtime
-- `redb`: Embedded database
+- `rusqlite` (bundled SQLite): Embedded index
 - `blake3`: Fast cryptographic hashing
 - `rayon`: Parallel processing
 - `clap`: CLI argument parsing
@@ -488,7 +488,7 @@ ms_print massif.out.*
 
 1. **Enable debug logging**: `RUST_LOG=debug cargo run`
 2. **Test single file**: Create minimal test case in `test_scan_dir/`
-3. **Database inspection**: Use redb CLI tools or write custom inspector
+3. **Database inspection**: Use the `sqlite3` CLI from the dev shell (`sqlite3 wupdedup.db .schema`)
 4. **Benchmark specific operations**: Use criterion's `bench_function`
 
 ## Code Style Guidelines
