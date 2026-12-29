@@ -1,7 +1,7 @@
 use anyhow::{Context, Result};
 use std::fs;
 use std::path::{Path, PathBuf};
-use tracing::{debug, info, warn};
+use tracing::{error, info, warn};
 
 #[derive(Debug, Clone)]
 pub enum DedupeStrategy {
@@ -14,16 +14,11 @@ pub enum DedupeStrategy {
 pub struct DedupeEngine {
     strategy: DedupeStrategy,
     dry_run: bool,
-    auto_confirm: bool,
 }
 
 impl DedupeEngine {
-    pub fn new(strategy: DedupeStrategy, dry_run: bool, auto_confirm: bool) -> Self {
-        Self {
-            strategy,
-            dry_run,
-            auto_confirm,
-        }
+    pub fn new(strategy: DedupeStrategy, dry_run: bool) -> Self {
+        Self { strategy, dry_run }
     }
 
     /// Process a group of duplicate files
@@ -67,14 +62,6 @@ impl DedupeEngine {
             // Get file size before processing for space freed calculation
             let file_size = fs::metadata(duplicate).map(|m| m.len()).unwrap_or(0);
 
-            if !self.auto_confirm && !self.dry_run {
-                // In real implementation, would prompt user here
-                debug!(
-                    "Would prompt for confirmation to dedupe: {}",
-                    duplicate.display()
-                );
-            }
-
             match self.apply_strategy(original, duplicate) {
                 Ok(action) => {
                     match action {
@@ -98,8 +85,12 @@ impl DedupeEngine {
                     }
                 }
                 Err(e) => {
-                    warn!("Failed to process duplicate {}: {}", duplicate.display(), e);
-                    result.skipped += 1;
+                    error!(
+                        "Failed to process duplicate {}: {:#}",
+                        duplicate.display(),
+                        e
+                    );
+                    result.failed += 1;
                 }
             }
         }
@@ -234,23 +225,36 @@ pub struct DedupeResult {
     pub symlinked: usize,
     pub archived: usize,
     pub skipped: usize,
+    /// Actions that were attempted and returned an error.
+    pub failed: usize,
     pub space_freed: u64,
 }
 
 impl DedupeResult {
+    pub fn merge(&mut self, other: DedupeResult) {
+        self.deleted += other.deleted;
+        self.moved += other.moved;
+        self.symlinked += other.symlinked;
+        self.archived += other.archived;
+        self.skipped += other.skipped;
+        self.failed += other.failed;
+        self.space_freed += other.space_freed;
+    }
+
     pub fn total_processed(&self) -> usize {
         self.deleted + self.moved + self.symlinked + self.archived
     }
 
     pub fn summary(&self) -> String {
         format!(
-            "Processed: {} files (deleted: {}, moved: {}, symlinked: {}, archived: {}, skipped: {}), Space freed: {} MB",
+            "Processed: {} files (deleted: {}, moved: {}, symlinked: {}, archived: {}, skipped: {}, failed: {}), Space freed: {} MB",
             self.total_processed(),
             self.deleted,
             self.moved,
             self.symlinked,
             self.archived,
             self.skipped,
+            self.failed,
             self.space_freed / (1024 * 1024)
         )
     }
@@ -286,7 +290,7 @@ mod tests {
 
     #[test]
     fn test_dedupe_engine_dry_run() {
-        let engine = DedupeEngine::new(DedupeStrategy::Delete, true, false);
+        let engine = DedupeEngine::new(DedupeStrategy::Delete, true);
 
         let temp_dir = TempDir::new().unwrap();
         let file1 = temp_dir.path().join("file1.txt");
@@ -306,7 +310,7 @@ mod tests {
 
     #[test]
     fn test_dedupe_engine_delete() {
-        let engine = DedupeEngine::new(DedupeStrategy::Delete, false, true);
+        let engine = DedupeEngine::new(DedupeStrategy::Delete, false);
 
         let temp_dir = TempDir::new().unwrap();
         let file1 = temp_dir.path().join("file1.txt");
@@ -333,7 +337,7 @@ mod tests {
     fn test_dedupe_engine_move() {
         let engine_dir = TempDir::new().unwrap();
         let target_dir = engine_dir.path().join("duplicates");
-        let engine = DedupeEngine::new(DedupeStrategy::Move(target_dir.clone()), false, true);
+        let engine = DedupeEngine::new(DedupeStrategy::Move(target_dir.clone()), false);
 
         let temp_dir = TempDir::new().unwrap();
         let file1 = temp_dir.path().join("file1.txt");
@@ -355,7 +359,7 @@ mod tests {
 
     #[test]
     fn test_dedupe_engine_missing_files() {
-        let engine = DedupeEngine::new(DedupeStrategy::Delete, false, true);
+        let engine = DedupeEngine::new(DedupeStrategy::Delete, false);
 
         let temp_dir = TempDir::new().unwrap();
         let file1 = temp_dir.path().join("exists.txt");
@@ -374,7 +378,7 @@ mod tests {
 
     #[test]
     fn test_dedupe_engine_original_missing() {
-        let engine = DedupeEngine::new(DedupeStrategy::Delete, false, true);
+        let engine = DedupeEngine::new(DedupeStrategy::Delete, false);
 
         let temp_dir = TempDir::new().unwrap();
         let file1 = temp_dir.path().join("missing.txt");
@@ -391,6 +395,32 @@ mod tests {
         assert_eq!(result.skipped, 2); // Both files skipped
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn test_dedupe_engine_counts_failed_actions() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let engine = DedupeEngine::new(DedupeStrategy::Delete, false);
+
+        let temp_dir = TempDir::new().unwrap();
+        let locked = temp_dir.path().join("locked");
+        fs::create_dir(&locked).unwrap();
+        let file1 = temp_dir.path().join("file1.txt");
+        let file2 = locked.join("file2.txt");
+        fs::write(&file1, "content").unwrap();
+        fs::write(&file2, "content").unwrap();
+
+        // A read-only directory makes the unlink fail.
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o555)).unwrap();
+        let files = vec![file1.clone(), file2.clone()];
+        let result = engine.process_duplicates(&files).unwrap();
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
+
+        assert!(file2.exists());
+        assert_eq!(result.deleted, 0);
+        assert_eq!(result.failed, 1);
+    }
+
     #[test]
     fn test_dedupe_result_summary() {
         let result = DedupeResult {
@@ -399,6 +429,7 @@ mod tests {
             symlinked: 2,
             archived: 1,
             skipped: 1,
+            failed: 0,
             space_freed: 10 * 1024 * 1024, // 10 MB
         };
 

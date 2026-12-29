@@ -58,9 +58,10 @@ enum Commands {
         #[arg(long)]
         target_dir: Option<String>,
 
-        /// Automatically confirm all actions
+        /// Apply the strategy. Without this flag dedupe only reports what it
+        /// would do; nothing on disk is changed.
         #[arg(long)]
-        auto: bool,
+        yes: bool,
 
         /// Perform a dry run (preview changes without applying)
         #[arg(long)]
@@ -122,10 +123,10 @@ async fn main() -> Result<()> {
                 show_only,
                 strategy,
                 target_dir,
-                auto,
+                yes,
                 dry_run,
             } => {
-                run_dedupe(&config, show_only, strategy, target_dir, auto, dry_run).await?;
+                run_dedupe(&config, show_only, strategy, target_dir, yes, dry_run).await?;
             }
             Commands::Stats => {
                 show_stats(&config).await?;
@@ -182,7 +183,7 @@ async fn run_dedupe(
     show_only: bool,
     strategy: Option<Strategy>,
     target_dir: Option<String>,
-    auto: bool,
+    yes: bool,
     dry_run: bool,
 ) -> Result<()> {
     info!("Starting deduplication analysis");
@@ -276,11 +277,15 @@ async fn run_dedupe(
                 }
             };
 
-            let engine = dedupe::DedupeEngine::new(dedupe_strategy, dry_run, auto);
+            // Report-only unless the user explicitly opted in with --yes.
+            let report_only = !yes && !dry_run;
+            let engine = dedupe::DedupeEngine::new(dedupe_strategy, dry_run || report_only);
 
             println!("\n=== Applying Deduplication ===");
             if dry_run {
                 println!("[DRY RUN MODE - No files will be modified]");
+            } else if report_only {
+                println!("[REPORT ONLY - No files will be modified; pass --yes to apply]");
             }
 
             let mut total_result = dedupe::DedupeResult::default();
@@ -327,13 +332,12 @@ async fn run_dedupe(
                         // Sort paths to ensure consistent ordering (alphabetically)
                         paths.sort();
                         debug!("Processing {} duplicates with hash: {}", paths.len(), hash);
-                        if let Ok(result) = engine.process_duplicates(&paths) {
-                            total_result.deleted += result.deleted;
-                            total_result.moved += result.moved;
-                            total_result.symlinked += result.symlinked;
-                            total_result.archived += result.archived;
-                            total_result.skipped += result.skipped;
-                            total_result.space_freed += result.space_freed;
+                        match engine.process_duplicates(&paths) {
+                            Ok(result) => total_result.merge(result),
+                            Err(e) => {
+                                error!("Failed to process duplicate group {}: {:#}", hash, e);
+                                total_result.failed += paths.len() - 1;
+                            }
                         }
                     } else if paths.len() == 1 {
                         debug!("Only one file remains for hash {}, skipping", hash);
@@ -343,10 +347,15 @@ async fn run_dedupe(
 
             println!("\n=== Deduplication Complete ===");
             println!("{}", total_result.summary());
+
+            if total_result.failed > 0 {
+                db.close()?;
+                anyhow::bail!("{} dedupe action(s) failed", total_result.failed);
+            }
         } else {
-            println!("\nNote: Use --strategy flag to automatically deduplicate files.");
+            println!("\nNote: Use --strategy to choose an action for duplicates.");
             println!("Available strategies: delete, move, symlink, archive");
-            println!("Use --dry-run to preview changes without applying them.");
+            println!("Without --yes, a strategy only reports what it would do.");
         }
     }
 

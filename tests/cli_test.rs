@@ -337,7 +337,7 @@ fn test_dedupe_delete_strategy() -> Result<()> {
         .arg("--strategy")
         .arg("delete")
         .arg("--dry-run")
-        .arg("--auto")
+        .arg("--yes")
         .assert()
         .success()
         .stdout(predicate::str::contains("DRY RUN MODE"));
@@ -355,7 +355,7 @@ fn test_dedupe_delete_strategy() -> Result<()> {
         .arg("dedupe")
         .arg("--strategy")
         .arg("delete")
-        .arg("--auto")
+        .arg("--yes")
         .assert()
         .success()
         .stdout(predicate::str::contains("Deduplication Complete"));
@@ -405,7 +405,7 @@ fn test_dedupe_move_strategy() -> Result<()> {
         .arg("move")
         .arg("--target-dir")
         .arg(target_dir.to_str().unwrap())
-        .arg("--auto")
+        .arg("--yes")
         .assert()
         .success();
 
@@ -463,7 +463,7 @@ fn test_dedupe_archive_strategy() -> Result<()> {
         .arg("archive")
         .arg("--target-dir")
         .arg(archive_dir.to_str().unwrap())
-        .arg("--auto")
+        .arg("--yes")
         .assert()
         .success();
 
@@ -510,6 +510,106 @@ fn test_dedupe_no_duplicates() -> Result<()> {
         .assert()
         .success()
         .stdout(predicate::str::contains("No duplicate files found"));
+
+    Ok(())
+}
+
+#[test]
+fn test_dedupe_strategy_without_yes_is_report_only() -> Result<()> {
+    let temp_dir = TempDir::new()?;
+    let test_dir = temp_dir.path().join("test_files");
+    fs::create_dir_all(&test_dir)?;
+
+    let file1 = test_dir.join("file1.txt");
+    let file2 = test_dir.join("file2.txt");
+    fs::write(&file1, "same content")?;
+    fs::write(&file2, "same content")?;
+
+    let db_file = temp_dir.path().join("test.db");
+
+    Command::cargo_bin("wupdedup")?
+        .arg("--db-file")
+        .arg(&db_file)
+        .arg("scan")
+        .arg("--local")
+        .arg(&test_dir)
+        .assert()
+        .success();
+
+    // A destructive strategy without --yes must only report.
+    Command::cargo_bin("wupdedup")?
+        .arg("--db-file")
+        .arg(&db_file)
+        .arg("dedupe")
+        .arg("--strategy")
+        .arg("delete")
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("REPORT ONLY"));
+
+    assert!(file1.exists());
+    assert!(file2.exists(), "report-only run must not delete anything");
+
+    Ok(())
+}
+
+#[test]
+fn test_dedupe_auto_flag_is_gone() -> Result<()> {
+    Command::cargo_bin("wupdedup")?
+        .arg("dedupe")
+        .arg("--strategy")
+        .arg("delete")
+        .arg("--auto")
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("--auto"));
+
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn test_dedupe_failed_action_exits_non_zero() -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let temp_dir = TempDir::new()?;
+    let test_dir = temp_dir.path().join("test_files");
+    let locked = test_dir.join("locked");
+    fs::create_dir_all(&locked)?;
+
+    // file1 sorts first and is kept; the duplicate sits in a directory that
+    // will be read-only, so deleting it fails.
+    let file1 = test_dir.join("a_file1.txt");
+    let file2 = locked.join("file2.txt");
+    fs::write(&file1, "same content")?;
+    fs::write(&file2, "same content")?;
+
+    let db_file = temp_dir.path().join("test.db");
+
+    Command::cargo_bin("wupdedup")?
+        .arg("--db-file")
+        .arg(&db_file)
+        .arg("scan")
+        .arg("--local")
+        .arg(&test_dir)
+        .assert()
+        .success();
+
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o555))?;
+    let assert = Command::cargo_bin("wupdedup")?
+        .arg("--db-file")
+        .arg(&db_file)
+        .arg("dedupe")
+        .arg("--strategy")
+        .arg("delete")
+        .arg("--yes")
+        .assert();
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o755))?;
+
+    assert
+        .failure()
+        .stderr(predicate::str::contains("dedupe action(s) failed"));
+    assert!(file2.exists());
 
     Ok(())
 }
