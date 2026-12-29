@@ -25,6 +25,7 @@ use super::{Action, FileEvidence, Group, KIND_LOCAL, KIND_RCLONE, Op, Plan};
 use crate::config::RcloneConfig;
 use crate::dedupe::{DedupeResult, check_pair, is_missing, replace_with_symlink, verify_unchanged};
 use crate::journal::{self, Journal, Status};
+use crate::storage::archive::is_member_key;
 use crate::storage::local::{FileInfo, HASH_ALGO};
 use crate::storage::rclone::{RcloneSource, Stat};
 use crate::storage::{HashKind, Mutator, Source};
@@ -226,6 +227,23 @@ impl<'a> Applier<'a> {
                 })
                 .collect();
             if pending.is_empty() {
+                continue;
+            }
+            // Nothing inside an archive is ever changed or relied on as the
+            // kept copy, whatever the group's kind says.
+            let in_archive = |k: &super::Key| is_member_key(k.as_bytes());
+            if in_archive(&group.keep.path)
+                || pending
+                    .iter()
+                    .any(|a| in_archive(&a.file.path) || a.to.as_ref().is_some_and(in_archive))
+            {
+                for a in pending {
+                    let why = format!(
+                        "{}: the group names a file inside an archive; archives are read-only",
+                        describe(a)
+                    );
+                    self.refuse(plan_id, group, a, why, &mut report)?;
+                }
                 continue;
             }
             match group.kind.as_str() {
@@ -619,6 +637,64 @@ mod tests {
             let report = applier.apply_groups("p", std::slice::from_ref(&group))?;
             assert_eq!(report.deleted, 0);
             assert!(report.refused[0].contains(expect), "{:?}", report.refused);
+        }
+        Ok(())
+    }
+
+    /// A hand-made group naming an archive member is refused before any
+    /// source is touched, whatever kind it claims: rclone (an `:archive:`
+    /// key) or local (a `<zip>!/<member>` key), as duplicate or as kept file.
+    #[test]
+    fn test_archive_members_are_never_acted_on() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let local = dir.path().join("photo.jpg");
+        fs::write(&local, "same")?;
+        let ev = |key: &str| FileEvidence {
+            path: Key(key.as_bytes().to_vec()),
+            size: 4,
+            mtime_ns: Some(1),
+            hashes: BTreeMap::from([("md5".into(), "ab".into())]),
+        };
+        let local_key = local.to_string_lossy().into_owned();
+        let cases = [
+            (
+                KIND_RCLONE,
+                vec![ev("pics:a.jpg"), ev(":archive:pics:t.zip/a.jpg")],
+            ),
+            (
+                KIND_RCLONE,
+                vec![ev(":archive:pics:t.zip/a.jpg"), ev("pics:a.jpg")],
+            ),
+            (
+                KIND_LOCAL,
+                vec![ev(&local_key), ev("/d/takeout.zip!/a.jpg")],
+            ),
+            (
+                KIND_LOCAL,
+                vec![ev("/d/takeout.zip!/a.jpg"), ev(&local_key)],
+            ),
+        ];
+        for (kind, files) in cases {
+            let mut group =
+                group_with_actions(&DedupeStrategy::Delete, "src", kind, "md5", "ab", files);
+            finish_groups(std::slice::from_mut(&mut group));
+            let mut plan = Plan::new(&DedupeStrategy::Delete);
+            plan.groups.push(group);
+            let mut applier = Applier::new(
+                true,
+                Some(Journal::open_in_memory()?),
+                &LocalFs,
+                Remotes::none(),
+            );
+            let report = applier.apply(&plan, "p", None)?;
+            assert_eq!((report.deleted, report.skipped), (0, 1), "{kind}");
+            let journal = applier.into_journal().unwrap();
+            assert_eq!(journal.rows("p")?[0].status, Status::Refused);
+            assert!(
+                report.refused[0].contains("inside an archive"),
+                "{report:?}"
+            );
+            assert!(local.exists());
         }
         Ok(())
     }

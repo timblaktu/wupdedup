@@ -107,6 +107,7 @@ impl TestFixture {
             }),
             smugmug: None,
             rclone: Vec::new(),
+            archive: Vec::new(),
             profile: Default::default(),
         }
     }
@@ -239,4 +240,19 @@ pub mod assertions {
         assert_eq!(hash1, hash2, "Files should have same hash");
         Ok(())
     }
+}
+
+/// Write a zip at `path` with `members` (name, content), deflated, in order.
+#[allow(dead_code)]
+pub fn write_zip(path: &std::path::Path, members: &[(&str, &[u8])]) -> Result<()> {
+    use std::io::Write;
+    use zip::write::SimpleFileOptions;
+    let mut zip = zip::ZipWriter::new(fs::File::create(path)?);
+    let options = SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+    for (name, content) in members {
+        zip.start_file(*name, options)?;
+        zip.write_all(content)?;
+    }
+    zip.finish()?;
+    Ok(())
 }

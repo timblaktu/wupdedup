@@ -37,8 +37,9 @@ use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, BufReader, ReadBuf};
 use tokio::process::{ChildStdout, Command};
 use tracing::{debug, info, warn};
 
-use crate::config::RcloneConfig;
-use crate::storage::{Caps, Entry, EntryStream, HashKind, Mutator, Reader, Source};
+use crate::config::{ArchiveConfig, RcloneConfig};
+use crate::storage::archive;
+use crate::storage::{Caps, Entry, EntryStream, HashKind, Mutator, Provenance, Reader, Source};
 
 /// Oldest rclone release this module is tested against.
 pub const MIN_VERSION: (u32, u32) = (1, 72);
@@ -194,6 +195,14 @@ impl Rclone {
         parse_version(&out).with_context(|| format!("Unexpected `rclone version` output: {out}"))
     }
 
+    /// Modification time of the object at `path` (`rclone lsjson --stat`),
+    /// None when it cannot be read.
+    pub fn mod_time(&self, path: &str) -> Option<jiff::Timestamp> {
+        let out = self.run(&["lsjson", "--stat", path]).ok()?;
+        let item: LsjsonItem = serde_json::from_str(&out).ok()?;
+        item.mod_time?.parse().ok()
+    }
+
     /// Hash algorithms the backend at `root` supports
     /// (`rclone backend features`).
     pub fn supported_hashes(&self, root: &str) -> Result<Vec<String>> {
@@ -309,16 +318,24 @@ enum Skip {
     Dir,
     /// Size -1: the backend does not know it (Google Docs and the like).
     UnknownSize,
+    /// A Google Takeout sidecar inside an archive (metadata, not media).
+    Sidecar,
 }
 
 /// The entry for one lsjson item. Empty hash values (a hash the backend
 /// could not read for this object) are dropped.
-fn to_entry(source: &str, root: &str, item: LsjsonItem) -> Result<Entry, Skip> {
+fn to_entry(
+    source: &str,
+    root: &str,
+    provenance: &Provenance,
+    item: LsjsonItem,
+) -> Result<Entry, Skip> {
     if item.is_dir {
         return Err(Skip::Dir);
     }
     let size = u64::try_from(item.size).map_err(|_| Skip::UnknownSize)?;
     let mut entry = Entry::new(source, join_key(root, &item.path).into_bytes(), size);
+    entry.provenance = provenance.clone();
     entry.id = item.id.filter(|id| !id.is_empty());
     entry.mime = item.mime_type.filter(|m| !m.is_empty());
     entry.mtime = item.mod_time.as_deref().and_then(|t| {
@@ -338,12 +355,18 @@ fn to_entry(source: &str, root: &str, item: LsjsonItem) -> Result<Entry, Skip> {
 
 /// A remote (or a path inside one) listed through rclone. Its
 /// [`Mutator`] is offered only when the remote is marked read-write.
+///
+/// A root on rclone's archive backend (`:archive:remote:path.zip`) makes an
+/// archive source: kind `archive`, never read-write, Takeout sidecars
+/// (recognized by name) skipped, provenance `takeout` by default (see
+/// [`archive`]).
 pub struct RcloneSource {
     name: String,
     root: String,
     hashes: Vec<HashKind>,
     rclone: Rclone,
     read_write: bool,
+    provenance: Provenance,
 }
 
 /// What [`RcloneSource::stat_many`] found.
@@ -407,17 +430,29 @@ impl RcloneSource {
         } else {
             hashes
         };
+        let provenance = if archive::is_rclone_archive(&root) {
+            Provenance::Takeout(archive::takeout_date_from_name(&root))
+        } else {
+            Provenance::Live
+        };
         Ok(Self {
             name: name.into(),
             root,
             hashes,
             rclone,
             read_write: false,
+            provenance,
         })
     }
 
     /// The source described by one `[[rclone]]` config entry.
     pub fn from_config(config: &RcloneConfig) -> Result<Self> {
+        if config.read_write && archive::is_rclone_archive(config.remote.trim()) {
+            bail!(
+                "{} is inside an archive: archives are read-only, remove read_write",
+                config.remote
+            );
+        }
         let rclone = Rclone::new(config.config_file.clone())?;
         let hashes = config
             .hash_types
@@ -430,10 +465,52 @@ impl RcloneSource {
         )
     }
 
+    /// The archive source described by one `[[archive]]` entry with a
+    /// `remote` (the zip's rclone path; `:archive:` is added when missing).
+    pub fn from_archive_config(config: &ArchiveConfig) -> Result<Self> {
+        let remote = config
+            .remote
+            .as_deref()
+            .context("[[archive]] entry has no remote")?
+            .trim();
+        let root = if archive::is_rclone_archive(remote) {
+            remote.to_string()
+        } else {
+            format!("{}{remote}", archive::RCLONE_PREFIX)
+        };
+        let rclone = Rclone::new(config.config_file.clone())?;
+        let hashes = config
+            .hash_types
+            .iter()
+            .map(|h| HashKind::parse(h))
+            .collect();
+        let source = Self::new(config.name.clone(), &root, hashes, rclone)?;
+        let zip = &root[archive::RCLONE_PREFIX.len()..];
+        let provenance = archive::archive_provenance(config.provenance.as_deref(), zip, || {
+            source.rclone.mod_time(zip)
+        })?;
+        Ok(source.with_provenance(provenance))
+    }
+
     /// Builder: allow (or forbid) mutations through [`Source::mutator`].
+    /// An archive root stays read-only whatever is asked.
     pub fn with_read_write(mut self, read_write: bool) -> Self {
-        self.read_write = read_write;
+        if read_write && self.is_archive() {
+            warn!("{} is inside an archive: staying read-only", self.root);
+        }
+        self.read_write = read_write && !self.is_archive();
         self
+    }
+
+    /// Builder: tag every listed entry with `provenance`.
+    pub fn with_provenance(mut self, provenance: Provenance) -> Self {
+        self.provenance = provenance;
+        self
+    }
+
+    /// Whether the root is on rclone's archive backend.
+    pub fn is_archive(&self) -> bool {
+        archive::is_rclone_archive(&self.root)
     }
 
     /// Whether the remote is marked read-write.
@@ -493,7 +570,7 @@ impl RcloneSource {
         let mut found = HashMap::new();
         for line in String::from_utf8_lossy(&output.stdout).lines() {
             if let Line::Item(item) = parse_line(line)?
-                && let Ok(entry) = to_entry(&self.name, &self.root, item)
+                && let Ok(entry) = to_entry(&self.name, &self.root, &self.provenance, item)
             {
                 found.insert(entry.path.clone(), entry);
             }
@@ -547,10 +624,11 @@ impl RcloneSource {
     async fn produce(
         name: String,
         root: String,
+        provenance: Provenance,
         mut cmd: Command,
         tx: tokio::sync::mpsc::Sender<Result<Entry>>,
     ) {
-        let result = Self::produce_inner(&name, &root, &mut cmd, &tx).await;
+        let result = Self::produce_inner(&name, &root, &provenance, &mut cmd, &tx).await;
         if let Err(e) = result {
             let _ = tx.send(Err(e)).await;
         }
@@ -559,6 +637,7 @@ impl RcloneSource {
     async fn produce_inner(
         name: &str,
         root: &str,
+        provenance: &Provenance,
         cmd: &mut Command,
         tx: &tokio::sync::mpsc::Sender<Result<Entry>>,
     ) -> Result<()> {
@@ -575,11 +654,18 @@ impl RcloneSource {
 
         let mut lines = BufReader::new(stdout).lines();
         let (mut listed, mut hashless, mut unknown_size) = (0usize, 0usize, 0usize);
+        let mut sidecars = 0usize;
+        let in_archive = archive::is_rclone_archive(root);
         while let Some(line) = lines.next_line().await? {
             let Line::Item(item) = parse_line(&line)? else {
                 continue;
             };
-            match to_entry(name, root, item) {
+            let item = if in_archive && archive::is_sidecar_name(&item.path) {
+                Err(Skip::Sidecar)
+            } else {
+                Ok(item)
+            };
+            match item.and_then(|item| to_entry(name, root, provenance, item)) {
                 Ok(entry) => {
                     if entry.hashes.is_empty() {
                         hashless += 1;
@@ -592,6 +678,7 @@ impl RcloneSource {
                 }
                 Err(Skip::Dir) => {}
                 Err(Skip::UnknownSize) => unknown_size += 1,
+                Err(Skip::Sidecar) => sidecars += 1,
             }
         }
         let status = child.wait().await?;
@@ -606,6 +693,9 @@ impl RcloneSource {
         }
         if unknown_size > 0 {
             warn!("{root}: skipped {unknown_size} objects of unknown size");
+        }
+        if sidecars > 0 {
+            info!("{root}: skipped {sidecars} Takeout sidecars (metadata, not media)");
         }
         if hashless > 0 {
             warn!(
@@ -638,7 +728,11 @@ impl Source for RcloneSource {
     }
 
     fn kind(&self) -> &'static str {
-        "rclone"
+        if self.is_archive() {
+            archive::KIND
+        } else {
+            "rclone"
+        }
     }
 
     fn caps(&self) -> Caps {
@@ -662,7 +756,13 @@ impl Source for RcloneSource {
         let mut cmd = self.rclone.command();
         cmd.args(self.lsjson_args());
         debug!("Running {:?}", cmd.as_std());
-        tokio::spawn(Self::produce(self.name.clone(), self.root.clone(), cmd, tx));
+        tokio::spawn(Self::produce(
+            self.name.clone(),
+            self.root.clone(),
+            self.provenance.clone(),
+            cmd,
+            tx,
+        ));
         futures_util::stream::unfold(rx, |mut rx| async move {
             rx.recv().await.map(|item| (item, rx))
         })
@@ -893,7 +993,7 @@ mod tests {
         text.lines()
             .filter_map(|l| match parse_line(l).unwrap() {
                 Line::Frame => None,
-                Line::Item(item) => Some(to_entry("cloud", root, item)),
+                Line::Item(item) => Some(to_entry("cloud", root, &Provenance::Live, item)),
             })
             .collect()
     }
@@ -970,6 +1070,7 @@ mod tests {
                 config_file: None,
             },
             read_write: false,
+            provenance: Provenance::Live,
         };
         assert_eq!(
             src("photos:").relative(b"photos:a/b.jpg").unwrap(),
@@ -988,6 +1089,10 @@ mod tests {
         let rw = src("photos:").with_read_write(true);
         assert!(rw.mutator().is_some() && rw.caps().can_mutate);
         assert!(!fits_in_list("a\nb") && fits_in_list("a b*"));
+        // An archive root never becomes read-write.
+        let zip = src(":archive:photos:t.zip").with_read_write(true);
+        assert!(zip.mutator().is_none() && !zip.caps().can_mutate);
+        assert_eq!(zip.kind(), "archive");
     }
 
     #[test]
@@ -1031,6 +1136,7 @@ mod tests {
                 config_file: None,
             },
             read_write: false,
+            provenance: Provenance::Live,
         };
         assert_eq!(
             src.lsjson_args(),

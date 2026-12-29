@@ -6,7 +6,7 @@
 -- extensions) so a later move to a pure-Rust engine stays cheap.
 
 -- One row per user-facing bucket ("local", "smugmug", ...). kind names the
--- Source implementation that scans it ('local', 'smugmug', 'rclone', ...);
+-- Source implementation that scans it ('local', 'smugmug', 'rclone', 'archive', ...);
 -- NULL until the first scan. Only 'local' rows are ever acted on as paths.
 CREATE TABLE sources (
   id        INTEGER PRIMARY KEY,
@@ -38,6 +38,7 @@ CREATE TABLE files (
   mime      TEXT,
   object_id TEXT,                         -- provider object id, when the source has one
   provenance TEXT,                        -- 'live' | 'takeout:<date>' | 'exporter:<tool>'
+  meta      TEXT,                         -- JSON object of extra metadata (Takeout sidecar), or NULL
   seen_scan INTEGER NOT NULL,             -- last scan that saw it (pruning)
   UNIQUE (source_id, path)
 ) STRICT;

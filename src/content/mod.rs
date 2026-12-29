@@ -6,18 +6,27 @@ use std::path::Path;
 pub fn get_type(path: &Path) -> Result<String> {
     // Open the file and read the first 512 bytes for type detection
     let mut file = File::open(path)?;
-    let mut buffer = vec![0u8; 512];
+    let mut buffer = vec![0u8; HEAD_LEN];
     let bytes_read = file.read(&mut buffer)?;
     buffer.truncate(bytes_read);
+    Ok(type_of(&buffer, path))
+}
 
+/// Bytes of the start of a file that [`type_of`] looks at.
+pub const HEAD_LEN: usize = 512;
+
+/// MIME type from the first bytes of a file (`head`, up to [`HEAD_LEN`]),
+/// falling back to the extension of `name`. Used for files that are not on
+/// disk, such as zip archive members.
+pub fn type_of(head: &[u8], name: &Path) -> String {
     // Use infer crate to detect MIME type
-    if let Some(kind) = infer::get(&buffer) {
-        Ok(kind.mime_type().to_string())
+    if let Some(kind) = infer::get(head) {
+        kind.mime_type().to_string()
     } else {
         // Fall back to extension-based detection
-        if let Some(ext) = path.extension() {
+        if let Some(ext) = name.extension() {
             let ext_str = ext.to_string_lossy().to_lowercase();
-            Ok(match ext_str.as_str() {
+            match ext_str.as_str() {
                 "txt" => "text/plain",
                 "html" | "htm" => "text/html",
                 "css" => "text/css",
@@ -30,9 +39,9 @@ pub fn get_type(path: &Path) -> Result<String> {
                 "gz" => "application/gzip",
                 _ => "application/octet-stream",
             }
-            .to_string())
+            .to_string()
         } else {
-            Ok("application/octet-stream".to_string())
+            "application/octet-stream".to_string()
         }
     }
 }

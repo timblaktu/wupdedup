@@ -133,6 +133,7 @@ fn test_put_get_delete() {
         dev: Some(u64::MAX),
         inode: Some(42),
         mime: Some("image/jpeg".into()),
+        meta: Some(r#"{"sidecar":"a.jpg.json"}"#.into()),
         ..row("/photos/a.jpg", 1024, "ab12")
     }
     .with_hash("md5", "cd34");

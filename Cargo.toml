@@ -46,6 +46,9 @@ futures-util = { version = "0.3", default-features = false, features = ["std"] }
 infer = "0.22"
 reqwest = { version = "0.13", features = ["json"] }  # rustls is the default TLS backend since 0.13
 jiff = { version = "1.1.1", features = ["serde"] }
+# Takeout / exporter zips (ArchiveSource). Pure Rust only: no bzip2, zstd,
+# xz or AES (C or extra crates); deflate via zlib-rs, deflate64 decode.
+zip = { version = "9.10", default-features = false, features = ["deflate-flate2-zlib-rs", "deflate64", "jiff-1"] }
 
 [dev-dependencies]
 tempfile = "3.14"

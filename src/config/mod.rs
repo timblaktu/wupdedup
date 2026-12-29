@@ -19,6 +19,10 @@ pub struct Config {
     /// rclone remotes to scan, one `[[rclone]]` table each.
     #[serde(default)]
     pub rclone: Vec<RcloneConfig>,
+    /// Zip archives to scan (Google Takeout, exporter zips), one
+    /// `[[archive]]` table each. Always read-only.
+    #[serde(default)]
+    pub archive: Vec<ArchiveConfig>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
@@ -70,6 +74,37 @@ pub struct RcloneConfig {
     /// false: actions on the remote are refused.
     #[serde(default)]
     pub read_write: bool,
+}
+
+/// One zip archive (a Google Takeout part, an exporter's zip). Exactly one
+/// of `path` (a local zip, read with a Rust zip reader) and `remote` (a zip
+/// in a cloud, listed through rclone's `:archive:` backend) is set. Archive
+/// sources are never changed: no plan or apply action touches their files.
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+pub struct ArchiveConfig {
+    /// Bucket name in the index. The parts of one Takeout export
+    /// (`takeout-...-001.zip`, `-002.zip`, ...) may share one name.
+    pub name: String,
+    /// A local zip file.
+    #[serde(default)]
+    pub path: Option<PathBuf>,
+    /// The rclone path of a zip (`gdrive:Takeout/takeout-...-001.zip`); the
+    /// `:archive:` prefix is added when missing.
+    #[serde(default)]
+    pub remote: Option<String>,
+    /// Provenance label of every file in the archive: `takeout`,
+    /// `takeout:<date>` or `exporter:<tool>`. Default `takeout`; a
+    /// `takeout` label without a date gets the date from the zip's name
+    /// (`takeout-20240115T...-001.zip`), else from the zip's mtime.
+    #[serde(default)]
+    pub provenance: Option<String>,
+    /// `remote` only: digests to list (the `:archive:` backend offers
+    /// crc32 only). Empty: whatever the backend offers.
+    #[serde(default)]
+    pub hash_types: Vec<String>,
+    /// `remote` only: the rclone config file (default: rclone's own).
+    #[serde(default)]
+    pub config_file: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -174,6 +209,7 @@ impl Default for Config {
             local: None,
             smugmug: None,
             rclone: Vec::new(),
+            archive: Vec::new(),
         }
     }
 }
@@ -340,6 +376,40 @@ mod tests {
                     hash_types: vec!["md5".into(), "sha1".into()],
                     config_file: Some(PathBuf::from("/etc/rclone.conf")),
                     read_write: true,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn test_load_archives_from_file() {
+        let dir = TempDir::new().unwrap();
+        std::fs::write(
+            dir.path().join("config.toml"),
+            "[[archive]]\nname = \"takeout\"\npath = \"/data/takeout-20240115T101010Z-001.zip\"\n\n\
+             [[archive]]\nname = \"cloud-takeout\"\nremote = \"gdrive:Takeout/t.zip\"\n\
+             provenance = \"exporter:osxphotos\"\n",
+        )
+        .unwrap();
+        let config = Config::load_from(dir.path(), env(&[])).unwrap();
+        assert_eq!(
+            config.archive,
+            vec![
+                ArchiveConfig {
+                    name: "takeout".into(),
+                    path: Some(PathBuf::from("/data/takeout-20240115T101010Z-001.zip")),
+                    remote: None,
+                    provenance: None,
+                    hash_types: vec![],
+                    config_file: None,
+                },
+                ArchiveConfig {
+                    name: "cloud-takeout".into(),
+                    path: None,
+                    remote: Some("gdrive:Takeout/t.zip".into()),
+                    provenance: Some("exporter:osxphotos".into()),
+                    hash_types: vec![],
+                    config_file: None,
                 },
             ]
         );

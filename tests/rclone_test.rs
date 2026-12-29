@@ -3,17 +3,20 @@
 //! config file, never the user's. rclone must be on PATH: `nix develop` and
 //! the flake checks provide it.
 
+mod common;
+
 use anyhow::Result;
 use std::fs;
 use std::path::{Path, PathBuf};
 use tempfile::TempDir;
 use tokio::io::AsyncReadExt;
-use wupdedup::config::RcloneConfig;
+use wupdedup::config::{ArchiveConfig, RcloneConfig};
 use wupdedup::db::DB;
 use wupdedup::dedupe::DedupeStrategy;
 use wupdedup::journal::{Journal, Status};
 use wupdedup::plan::apply::{Applier, Remotes};
 use wupdedup::plan::{KIND_RCLONE, Op, Plan, build_plan, plan_id};
+use wupdedup::storage::archive::ArchiveSource;
 use wupdedup::storage::local::{LocalFs, LocalSource};
 use wupdedup::storage::rclone::{Rclone, RcloneSource};
 use wupdedup::storage::{HashKind, Source, scan_source};
@@ -368,4 +371,126 @@ fn test_remote_move_never_overwrites_and_delete_one() {
         m.delete(b"pics:c.jpg").is_err(),
         "deletefile of a missing file fails"
     );
+}
+
+// ---- zips in a cloud through rclone's archive backend (plan 002 P7) ----
+
+/// A zip inside the `pics:` remote, listed as `:archive:pics:<zip>`: kind
+/// `archive`, read-only, CRC-32 digests equal to the ones a local
+/// `ArchiveSource` reads from the same zip, sidecars skipped by name,
+/// provenance from the zip's name.
+#[tokio::test]
+async fn test_zip_in_remote_lists_as_read_only_archive() -> Result<()> {
+    let remote = Remote::new(&[]);
+    let zip_rel = "Takeout/takeout-20240115T101010Z-001.zip";
+    let zip = remote.root.join(zip_rel);
+    fs::create_dir_all(zip.parent().unwrap())?;
+    common::write_zip(
+        &zip,
+        &[
+            ("Takeout/Google Photos/Trip/IMG_1.jpg", SAME),
+            (
+                "Takeout/Google Photos/Trip/IMG_1.jpg.supplemental-metadata.json",
+                br#"{"title":"IMG_1.jpg","photoTakenTime":{"timestamp":"1700000000"}}"#,
+            ),
+            ("Takeout/Google Photos/Trip/IMG_1(1).jpg", SAME),
+            (
+                "Takeout/Google Photos/Trip/metadata.json",
+                br#"{"title":"Trip"}"#,
+            ),
+        ],
+    )?;
+    let config = ArchiveConfig {
+        name: "cloud-takeout".into(),
+        path: None,
+        remote: Some(format!("pics:{zip_rel}")),
+        provenance: None,
+        hash_types: vec![],
+        config_file: Some(remote.config.clone()),
+    };
+    let src = RcloneSource::from_archive_config(&config)?;
+    assert_eq!(src.root(), format!(":archive:pics:{zip_rel}"));
+    assert_eq!(src.kind(), "archive");
+    assert!(src.mutator().is_none() && !src.caps().can_mutate);
+    assert_eq!(src.hashes(), [HashKind::Other("crc32".into())]);
+
+    let db = DB::open_in_memory()?;
+    assert_eq!(scan_source(&src, &db).await?.entries, 3);
+    let bucket = db.bucket("cloud-takeout")?;
+    assert_eq!(bucket.kind()?.as_deref(), Some("archive"));
+    let all = bucket.all()?;
+    let keys: Vec<String> = all.iter().map(|r| r.key()).collect();
+    let prefix = format!(":archive:pics:{zip_rel}/Takeout/Google Photos/Trip");
+    assert_eq!(
+        keys,
+        vec![
+            format!("{prefix}/IMG_1(1).jpg"),
+            format!("{prefix}/IMG_1.jpg"),
+            format!("{prefix}/metadata.json"),
+        ]
+    );
+    assert!(
+        all.iter()
+            .all(|r| r.provenance.as_deref() == Some("takeout:2024-01-15"))
+    );
+    assert_eq!(scan_source(&src, &db).await?.pruned, 0);
+
+    // The same zip read locally: the CRC-32 digests agree.
+    scan_source(&ArchiveSource::new("local-zip", &zip)?, &db).await?;
+    let local = db
+        .bucket("local-zip")?
+        .get(&format!(
+            "{}!/Takeout/Google Photos/Trip/IMG_1.jpg",
+            fs::canonicalize(&zip)?.display()
+        ))?
+        .unwrap();
+    assert_eq!(local.hash("crc32"), all[1].hash("crc32"));
+    assert!(all[1].hash("crc32").is_some());
+
+    // The two copies inside the zip are never planned.
+    let plan = build_plan(&db, &DedupeStrategy::Delete)?;
+    assert!(plan.groups.is_empty(), "{:?}", plan.groups);
+
+    // An `[[rclone]]` entry on the zip is an archive too, and may not be
+    // marked read-write.
+    let rclone_config = RcloneConfig {
+        name: "zip".into(),
+        remote: format!(":archive:pics:{zip_rel}"),
+        hash_types: vec![],
+        config_file: Some(remote.config.clone()),
+        read_write: true,
+    };
+    let err = RcloneSource::from_config(&rclone_config).err().unwrap();
+    assert!(err.to_string().contains("read-only"), "{err}");
+    let ro = RcloneSource::from_config(&RcloneConfig {
+        read_write: false,
+        ..rclone_config
+    })?;
+    assert_eq!(ro.kind(), "archive");
+    assert!(ro.mutator().is_none());
+    Ok(())
+}
+
+/// Without a date in the zip's name, the provenance date is the zip's
+/// modification time as rclone reports it.
+#[tokio::test]
+async fn test_remote_archive_date_falls_back_to_zip_mtime() -> Result<()> {
+    let remote = Remote::new(&[]);
+    let zip = remote.root.join("export.zip");
+    common::write_zip(&zip, &[("a.jpg", b"a")])?;
+    let mtime = jiff::Timestamp::try_from(fs::metadata(&zip)?.modified()?)?;
+    let date = mtime.to_zoned_datetime(jiff::tz::TimeZone::UTC).date();
+    let src = RcloneSource::from_archive_config(&ArchiveConfig {
+        name: "z".into(),
+        path: None,
+        remote: Some(":archive:pics:export.zip".into()),
+        provenance: None,
+        hash_types: vec![],
+        config_file: Some(remote.config.clone()),
+    })?;
+    let db = DB::open_in_memory()?;
+    scan_source(&src, &db).await?;
+    let row = &db.bucket("z")?.all()?[0];
+    assert_eq!(row.provenance, Some(format!("takeout:{date}")));
+    Ok(())
 }
