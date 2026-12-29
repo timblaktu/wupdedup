@@ -39,6 +39,9 @@ clap = { version = "4.5", features = ["derive"] }
 walkdir = "3"
 rayon = "1.10"
 blake3 = "1.5"
+md-5 = "0.11"                     # cloud providers (SmugMug, Drive, S3 ETag) list MD5
+sha1 = "0.11"                     # OneDrive personal, Box, pCloud list SHA-1
+futures-util = { version = "0.3", default-features = false, features = ["std"] }  # Source::list streams
 infer = "0.22"
 reqwest = { version = "0.13", features = ["json"] }  # rustls is the default TLS backend since 0.13
 jiff = { version = "1.1.1", features = ["serde"] }

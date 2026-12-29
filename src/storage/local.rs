@@ -1,9 +1,7 @@
 use anyhow::{Context, Result};
 use async_trait::async_trait;
-use blake3::Hasher;
 use rayon::prelude::*;
 use std::fs;
-use std::io::Read;
 use std::path::{Path, PathBuf};
 use tracing::{debug, error, info};
 use walkdir::{DirEntry, WalkDir};
@@ -49,20 +47,7 @@ impl LocalStrategy {
 
 /// BLAKE3 hash of a file's content, as lowercase hex.
 pub fn hash_file(path: &Path) -> Result<String> {
-    let mut file = fs::File::open(path)?;
-    let mut hasher = Hasher::new();
-
-    // Read file in chunks for better performance
-    let mut buffer = vec![0u8; 65536]; // 64KB chunks
-    loop {
-        let bytes_read = file.read(&mut buffer)?;
-        if bytes_read == 0 {
-            break;
-        }
-        hasher.update(&buffer[..bytes_read]);
-    }
-
-    Ok(hasher.finalize().to_hex().to_string())
+    crate::storage::hash::blake3_file(path)
 }
 
 #[async_trait]

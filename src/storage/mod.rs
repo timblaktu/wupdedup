@@ -6,6 +6,7 @@ use tracing::{debug, info};
 use crate::config::Config;
 use crate::db::Bucket;
 
+pub mod hash;
 pub mod local;
 pub mod smugmug;
 pub mod smugmug_mock;
