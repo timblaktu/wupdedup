@@ -70,3 +70,7 @@ harness = false
 [[bench]]
 name = "db_benchmark"
 harness = false
+
+[[bench]]
+name = "scan_benchmark"
+harness = false

@@ -2,17 +2,12 @@ mod common;
 
 use anyhow::Result;
 use common::assertions::*;
-use common::perf::PerfTimer;
 use common::*;
-use rstest::*;
-use serial_test::serial;
 use std::fs;
 use std::sync::Arc;
-use std::time::Duration;
 use wupdedup::storage::StorageStrategyContext;
 use wupdedup::storage::local::LocalStrategy;
 
-#[rstest]
 #[tokio::test]
 async fn test_scan_empty_directory() -> Result<()> {
     let fixture = TestFixture::new()?.with_db()?;
@@ -32,7 +27,6 @@ async fn test_scan_empty_directory() -> Result<()> {
     Ok(())
 }
 
-#[rstest]
 #[tokio::test]
 async fn test_scan_standard_layout() -> Result<()> {
     let fixture = TestFixture::new()?.with_db()?;
@@ -56,7 +50,6 @@ async fn test_scan_standard_layout() -> Result<()> {
     Ok(())
 }
 
-#[rstest]
 #[tokio::test]
 async fn test_scan_with_duplicates() -> Result<()> {
     let fixture = TestFixture::new()?.with_db()?;
@@ -79,9 +72,8 @@ async fn test_scan_with_duplicates() -> Result<()> {
     Ok(())
 }
 
-#[rstest]
 #[tokio::test]
-async fn test_scan_performance_many_files() -> Result<()> {
+async fn test_scan_many_files() -> Result<()> {
     let fixture = TestScenarioBuilder::new()?
         .with_files(1000)
         .build()?
@@ -93,16 +85,13 @@ async fn test_scan_performance_many_files() -> Result<()> {
     let bucket = fixture.db.as_ref().unwrap().bucket("test")?;
     context.set_bucket(bucket);
 
-    let timer = PerfTimer::new("Scan 1000 files");
     context.scan_tree().await?;
-    timer.assert_under(Duration::from_secs(5)); // Should scan 1000 files in under 5 seconds
 
     assert_eq!(context.file_count, 1000);
 
     Ok(())
 }
 
-#[rstest]
 #[tokio::test]
 async fn test_scan_large_file() -> Result<()> {
     let fixture = TestFixture::new()?.with_db()?;
@@ -114,9 +103,7 @@ async fn test_scan_large_file() -> Result<()> {
     let bucket = fixture.db.as_ref().unwrap().bucket("test")?;
     context.set_bucket(bucket);
 
-    let timer = PerfTimer::new("Hash 100MB file");
     context.scan_tree().await?;
-    timer.assert_under(Duration::from_secs(3)); // Blake3 should hash 100MB in under 3 seconds
 
     assert_eq!(context.file_count, 1);
     assert!(fixture.verify_in_db("large.bin")?);
@@ -124,7 +111,6 @@ async fn test_scan_large_file() -> Result<()> {
     Ok(())
 }
 
-#[rstest]
 #[tokio::test]
 async fn test_scan_deeply_nested() -> Result<()> {
     let fixture = TestFixture::new()?.with_db()?;
@@ -147,7 +133,6 @@ async fn test_scan_deeply_nested() -> Result<()> {
     Ok(())
 }
 
-#[rstest]
 #[tokio::test]
 async fn test_scan_special_characters_in_names() -> Result<()> {
     let fixture = TestFixture::new()?.with_db()?;
@@ -183,8 +168,6 @@ async fn test_scan_special_characters_in_names() -> Result<()> {
     Ok(())
 }
 
-#[rstest]
-#[serial]
 #[tokio::test]
 async fn test_scan_persistence_across_sessions() -> Result<()> {
     use tempfile::tempdir;
@@ -253,7 +236,6 @@ async fn test_scan_persistence_across_sessions() -> Result<()> {
     Ok(())
 }
 
-#[rstest]
 #[tokio::test]
 async fn test_concurrent_scans_different_buckets() -> Result<()> {
     let fixture = TestFixture::new()?.with_db()?;
@@ -288,7 +270,6 @@ async fn test_concurrent_scans_different_buckets() -> Result<()> {
     Ok(())
 }
 
-#[rstest]
 #[tokio::test]
 async fn test_scan_handles_io_errors_gracefully() -> Result<()> {
     let fixture = TestFixture::new()?.with_db()?;
@@ -316,7 +297,6 @@ async fn test_scan_handles_io_errors_gracefully() -> Result<()> {
     Ok(())
 }
 
-#[rstest]
 #[tokio::test]
 async fn test_scan_with_permission_denied_files() -> Result<()> {
     use std::os::unix::fs::PermissionsExt;
@@ -352,7 +332,6 @@ async fn test_scan_with_permission_denied_files() -> Result<()> {
     Ok(())
 }
 
-#[rstest]
 #[tokio::test]
 async fn test_scan_with_symlinks() -> Result<()> {
     use std::os::unix::fs;
@@ -395,7 +374,6 @@ async fn test_scan_with_symlinks() -> Result<()> {
     Ok(())
 }
 
-#[rstest]
 #[tokio::test]
 async fn test_scan_refuses_overlapping_roots_in_same_bucket() -> Result<()> {
     let fixture = TestFixture::new()?.with_db()?;
@@ -431,7 +409,6 @@ async fn test_scan_refuses_overlapping_roots_in_same_bucket() -> Result<()> {
     Ok(())
 }
 
-#[rstest]
 #[tokio::test]
 async fn test_scan_with_zero_byte_files() -> Result<()> {
     let fixture = TestFixture::new()?.with_db()?;
@@ -463,7 +440,6 @@ async fn test_scan_with_zero_byte_files() -> Result<()> {
     Ok(())
 }
 
-#[rstest]
 #[tokio::test]
 async fn test_rescan_idempotency() -> Result<()> {
     let fixture = TestFixture::new()?.with_db()?;

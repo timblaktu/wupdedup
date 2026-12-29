@@ -1,15 +1,9 @@
 use anyhow::Result;
-use once_cell::sync::Lazy;
 use std::fs;
 use std::path::PathBuf;
-use std::sync::Mutex;
 use tempfile::{TempDir, tempdir};
 use wupdedup::config::{Config, LocalConfig};
 use wupdedup::db::DB;
-
-// Global test mutex for tests that need exclusive access
-#[allow(dead_code)] // Used across different test modules
-pub static TEST_MUTEX: Lazy<Mutex<()>> = Lazy::new(|| Mutex::new(()));
 
 /// Test fixture for managing temporary directories and files
 #[allow(dead_code)] // Used across different test modules
@@ -242,66 +236,5 @@ pub mod assertions {
 
         assert_eq!(hash1, hash2, "Files should have same hash");
         Ok(())
-    }
-}
-
-/// Performance testing helpers
-#[allow(dead_code)] // Test utility functions used across different test modules
-pub mod perf {
-    use std::time::{Duration, Instant};
-
-    #[allow(dead_code)] // Test utility structure used across different test modules
-    pub struct PerfTimer {
-        start: Instant,
-        name: String,
-    }
-
-    #[allow(dead_code)] // Test utility functions used across different test modules
-    impl PerfTimer {
-        pub fn new(name: impl Into<String>) -> Self {
-            Self {
-                start: Instant::now(),
-                name: name.into(),
-            }
-        }
-
-        pub fn elapsed(&self) -> Duration {
-            self.start.elapsed()
-        }
-
-        pub fn assert_under(&self, max_duration: Duration) {
-            let elapsed = self.elapsed();
-            assert!(
-                elapsed < max_duration,
-                "{} took {:?}, expected under {:?}",
-                self.name,
-                elapsed,
-                max_duration
-            );
-        }
-    }
-
-    impl Drop for PerfTimer {
-        fn drop(&mut self) {
-            println!("{} took {:?}", self.name, self.elapsed());
-        }
-    }
-}
-
-/// Test data generators
-#[allow(dead_code)] // Test utility functions used across different test modules
-pub mod generators {
-    use proptest::prelude::*;
-
-    pub fn file_path_strategy() -> impl Strategy<Value = String> {
-        "[a-z]+(/[a-z]+){0,3}\\.[a-z]{2,4}"
-    }
-
-    pub fn file_content_strategy() -> impl Strategy<Value = Vec<u8>> {
-        prop::collection::vec(any::<u8>(), 0..10000)
-    }
-
-    pub fn hash_strategy() -> impl Strategy<Value = String> {
-        "[0-9a-f]{64}"
     }
 }
