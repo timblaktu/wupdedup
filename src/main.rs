@@ -301,18 +301,17 @@ async fn run_dedupe(
                 let duplicates = bucket.find_duplicates()?;
 
                 for (hash, file_keys) in duplicates {
-                    // Get the actual file data from the bucket and extract paths
-                    let mut paths: Vec<PathBuf> = Vec::new();
+                    // Load the index records; the engine re-checks each one
+                    // against the disk before acting.
+                    let mut records: Vec<FileInfo> = Vec::new();
 
                     for key in &file_keys {
-                        // Get the file data from the bucket
-                        if let Ok(Some(data)) = bucket.get(key) {
-                            // Deserialize FileInfo to get the actual path
-                            match serde_json::from_slice::<FileInfo>(&data) {
+                        match bucket.get(key) {
+                            Ok(Some(data)) => match serde_json::from_slice::<FileInfo>(&data) {
                                 Ok(file_info) => {
-                                    // Only process local files that exist
-                                    if file_info.path.exists() {
-                                        paths.push(file_info.path);
+                                    // lstat: a dangling symlink still counts as present
+                                    if std::fs::symlink_metadata(&file_info.path).is_ok() {
+                                        records.push(file_info);
                                     } else {
                                         warn!("File no longer exists: {:?}", file_info.path);
                                     }
@@ -323,25 +322,38 @@ async fn run_dedupe(
                                         key, e
                                     );
                                 }
-                            }
+                            },
+                            Ok(None) => warn!("Index entry without a record: '{}'", key),
+                            Err(e) => warn!("Failed to read record '{}': {}", key, e),
                         }
                     }
 
                     // Only process if we have at least 2 existing files
-                    if paths.len() >= 2 {
-                        // Sort paths to ensure consistent ordering (alphabetically)
-                        paths.sort();
-                        debug!("Processing {} duplicates with hash: {}", paths.len(), hash);
-                        match engine.process_duplicates(&paths) {
+                    if records.len() >= 2 {
+                        // Sort by path for a deterministic kept file
+                        records.sort_by(|a, b| a.path.cmp(&b.path));
+                        debug!(
+                            "Processing {} duplicates with hash: {}",
+                            records.len(),
+                            hash
+                        );
+                        match engine.process_duplicates(&records) {
                             Ok(result) => total_result.merge(result),
                             Err(e) => {
                                 error!("Failed to process duplicate group {}: {:#}", hash, e);
-                                total_result.failed += paths.len() - 1;
+                                total_result.failed += records.len() - 1;
                             }
                         }
-                    } else if paths.len() == 1 {
+                    } else if records.len() == 1 {
                         debug!("Only one file remains for hash {}, skipping", hash);
                     }
+                }
+            }
+
+            if !total_result.refused.is_empty() {
+                println!("\n=== Refused by safety check ===");
+                for reason in &total_result.refused {
+                    println!("  {}", reason);
                 }
             }
 

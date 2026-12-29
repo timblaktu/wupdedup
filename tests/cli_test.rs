@@ -664,3 +664,105 @@ fn test_same_tree_scanned_via_relative_and_absolute_root() -> Result<()> {
 
     Ok(())
 }
+
+fn scan_dir(db_file: &std::path::Path, dir: &std::path::Path) -> Result<()> {
+    Command::cargo_bin("wupdedup")?
+        .arg("--db-file")
+        .arg(db_file)
+        .arg("scan")
+        .arg("--local")
+        .arg(dir)
+        .assert()
+        .success();
+    Ok(())
+}
+
+fn dedupe_delete_yes(db_file: &std::path::Path) -> Result<assert_cmd::assert::Assert> {
+    Ok(Command::cargo_bin("wupdedup")?
+        .arg("--db-file")
+        .arg(db_file)
+        .arg("dedupe")
+        .arg("--strategy")
+        .arg("delete")
+        .arg("--yes")
+        .assert())
+}
+
+#[test]
+fn test_dedupe_refuses_file_changed_after_scan() -> Result<()> {
+    let temp_dir = TempDir::new()?;
+    let test_dir = temp_dir.path().join("test_files");
+    fs::create_dir_all(&test_dir)?;
+    let keep = test_dir.join("a.txt");
+    let dup = test_dir.join("b.txt");
+    fs::write(&keep, "shared content")?;
+    fs::write(&dup, "shared content")?;
+    let db_file = temp_dir.path().join("test.db");
+
+    scan_dir(&db_file, &test_dir)?;
+
+    // The user edits b.txt after the scan; the index is now stale.
+    fs::write(&dup, "edited after the scan, now unique")?;
+
+    dedupe_delete_yes(&db_file)?
+        .success()
+        .stdout(predicate::str::contains("Refused by safety check"));
+
+    assert!(keep.exists());
+    assert_eq!(
+        fs::read_to_string(&dup)?,
+        "edited after the scan, now unique"
+    );
+
+    Ok(())
+}
+
+#[test]
+fn test_dedupe_after_rescan_ignores_stale_index_entry() -> Result<()> {
+    let temp_dir = TempDir::new()?;
+    let test_dir = temp_dir.path().join("test_files");
+    fs::create_dir_all(&test_dir)?;
+    let keep = test_dir.join("a.txt");
+    let dup = test_dir.join("b.txt");
+    fs::write(&keep, "shared content")?;
+    fs::write(&dup, "shared content")?;
+    let db_file = temp_dir.path().join("test.db");
+
+    scan_dir(&db_file, &test_dir)?;
+    fs::write(&dup, "edited, then rescanned")?;
+    // The rescan updates b.txt's record but leaves its old hash index entry.
+    scan_dir(&db_file, &test_dir)?;
+
+    dedupe_delete_yes(&db_file)?.success();
+
+    assert!(keep.exists());
+    assert_eq!(fs::read_to_string(&dup)?, "edited, then rescanned");
+
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn test_dedupe_symlink_in_scanned_tree_keeps_target() -> Result<()> {
+    let temp_dir = TempDir::new()?;
+    let test_dir = temp_dir.path().join("test_files");
+    fs::create_dir_all(&test_dir)?;
+    // The link sorts first. If it were indexed with its target's hash it
+    // would be kept and the target, the only real copy, deleted.
+    let target = test_dir.join("b_real.txt");
+    let link = test_dir.join("a_link.txt");
+    fs::write(&target, "the only real copy")?;
+    std::os::unix::fs::symlink(&target, &link)?;
+    let db_file = temp_dir.path().join("test.db");
+
+    scan_dir(&db_file, &test_dir)?;
+
+    dedupe_delete_yes(&db_file)?
+        .success()
+        .stdout(predicate::str::contains("No duplicate files found"));
+
+    assert_eq!(fs::read_to_string(&target)?, "the only real copy");
+    assert!(fs::symlink_metadata(&link)?.file_type().is_symlink());
+
+    Ok(())
+}

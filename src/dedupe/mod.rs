@@ -3,6 +3,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use tracing::{error, info, warn};
 
+use crate::storage::local::{FileInfo, hash_file};
+
 #[derive(Debug, Clone)]
 pub enum DedupeStrategy {
     Delete,           // Delete duplicate files (keep first)
@@ -21,48 +23,76 @@ impl DedupeEngine {
         Self { strategy, dry_run }
     }
 
-    /// Process a group of duplicate files
-    pub fn process_duplicates(&self, files: &[PathBuf]) -> Result<DedupeResult> {
+    /// Process a group of duplicate files.
+    ///
+    /// `files[0]` is kept; every other entry is a duplicate. Each entry is the
+    /// index record from the scan. Before any action (in dry runs too, so the
+    /// preview is honest) the kept file and each duplicate must pass the
+    /// safety gate (`verify_unchanged`), the two must be distinct files, and
+    /// their scanned hashes must agree; otherwise the duplicate is refused,
+    /// counted as skipped and reported in `DedupeResult::refused`.
+    pub fn process_duplicates(&self, files: &[FileInfo]) -> Result<DedupeResult> {
+        let mut result = DedupeResult::default();
         if files.len() < 2 {
-            return Ok(DedupeResult::default());
+            return Ok(result);
         }
 
         // Keep the first file as the original
         let original = &files[0];
         let duplicates = &files[1..];
 
-        // Verify original file exists
-        if !original.exists() {
+        if is_missing(&original.path) {
             warn!(
                 "Original file not found: {}, skipping group",
-                original.display()
+                original.path.display()
             );
-            let result = DedupeResult {
-                skipped: files.len(),
-                ..Default::default()
-            };
+            result.skipped = files.len();
+            return Ok(result);
+        }
+
+        // Full check of the kept file, including a re-hash, once per group.
+        if let Err(reason) = verify_unchanged(original, true) {
+            let msg = format!(
+                "Kept file {} failed the safety check ({}); skipping its group",
+                original.path.display(),
+                reason
+            );
+            warn!("{}", msg);
+            result.refused.push(msg);
+            result.skipped = duplicates.len();
             return Ok(result);
         }
 
         info!(
             "Processing {} duplicates of {}",
             duplicates.len(),
-            original.display()
+            original.path.display()
         );
 
-        let mut result = DedupeResult::default();
-
-        for duplicate in duplicates {
-            if !duplicate.exists() {
-                warn!("File not found: {}", duplicate.display());
+        for dup_info in duplicates {
+            if is_missing(&dup_info.path) {
+                warn!("File not found: {}", dup_info.path.display());
                 result.skipped += 1;
                 continue;
             }
 
-            // Get file size before processing for space freed calculation
-            let file_size = fs::metadata(duplicate).map(|m| m.len()).unwrap_or(0);
+            if let Err(reason) = check_pair(original, dup_info) {
+                let msg = format!(
+                    "Refusing {} (kept: {}): {}",
+                    dup_info.path.display(),
+                    original.path.display(),
+                    reason
+                );
+                warn!("{}", msg);
+                result.refused.push(msg);
+                result.skipped += 1;
+                continue;
+            }
 
-            match self.apply_strategy(original, duplicate) {
+            let file_size = dup_info.size;
+            let duplicate = dup_info.path.as_path();
+
+            match self.apply_strategy(&original.path, duplicate) {
                 Ok(action) => {
                     match action {
                         DedupeAction::Deleted => {
@@ -218,6 +248,89 @@ impl DedupeEngine {
     }
 }
 
+/// True only if nothing exists at `path` (not even a dangling symlink).
+fn is_missing(path: &Path) -> bool {
+    matches!(fs::symlink_metadata(path), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+}
+
+/// Safety gate for one file: it must still be a regular file (lstat, so a
+/// symlink fails), with the size and mtime recorded at scan time, and, when
+/// `rehash` is set, the same content hash. Returns the lstat metadata.
+fn verify_unchanged(file: &FileInfo, rehash: bool) -> std::result::Result<fs::Metadata, String> {
+    let meta = fs::symlink_metadata(&file.path).map_err(|e| format!("cannot stat: {e}"))?;
+    if !meta.is_file() {
+        return Err("not a regular file (symlink or special file)".to_string());
+    }
+    if meta.len() != file.size {
+        return Err(format!(
+            "size changed since scan ({} -> {} bytes)",
+            file.size,
+            meta.len()
+        ));
+    }
+    let mtime = meta
+        .modified()
+        .map_err(|e| format!("cannot read mtime: {e}"))
+        .and_then(|t| jiff::Timestamp::try_from(t).map_err(|e| format!("bad mtime: {e}")))?;
+    if mtime != file.modified {
+        return Err(format!(
+            "modified since scan ({} -> {})",
+            file.modified, mtime
+        ));
+    }
+    if rehash {
+        let hash = hash_file(&file.path).map_err(|e| format!("cannot re-hash: {e:#}"))?;
+        if hash != file.hash {
+            return Err("content changed since scan (hash mismatch)".to_string());
+        }
+    }
+    Ok(meta)
+}
+
+/// Identity of the file behind `meta`, to detect two paths that are the same
+/// file (hard link, bind mount, or one file reached under two roots).
+#[cfg(unix)]
+fn file_id(meta: &fs::Metadata) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    Some((meta.dev(), meta.ino()))
+}
+
+#[cfg(not(unix))]
+fn file_id(_meta: &fs::Metadata) -> Option<(u64, u64)> {
+    None
+}
+
+/// Gate for one (kept, duplicate) pair. The kept file was fully verified
+/// (including a re-hash) at the start of the group; here its metadata is
+/// checked again cheaply, the duplicate is fully verified, and the two must
+/// be different files with the same scanned hash.
+fn check_pair(original: &FileInfo, duplicate: &FileInfo) -> std::result::Result<(), String> {
+    if original.hash != duplicate.hash {
+        return Err(format!(
+            "index records disagree on the hash (kept {}, duplicate {}); the index is stale, rescan",
+            original.hash, duplicate.hash
+        ));
+    }
+    let kept_meta = verify_unchanged(original, false).map_err(|r| format!("kept file: {r}"))?;
+    let dup_meta = verify_unchanged(duplicate, true)?;
+    match (file_id(&kept_meta), file_id(&dup_meta)) {
+        (Some(a), Some(b)) if a == b => {
+            Err("same file as the kept copy (same device and inode)".to_string())
+        }
+        (Some(_), Some(_)) => Ok(()),
+        _ => {
+            // No inode numbers on this platform: compare resolved paths.
+            let a = fs::canonicalize(&original.path).map_err(|e| e.to_string())?;
+            let b = fs::canonicalize(&duplicate.path).map_err(|e| e.to_string())?;
+            if a == b {
+                Err("same file as the kept copy".to_string())
+            } else {
+                Ok(())
+            }
+        }
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct DedupeResult {
     pub deleted: usize,
@@ -228,6 +341,8 @@ pub struct DedupeResult {
     /// Actions that were attempted and returned an error.
     pub failed: usize,
     pub space_freed: u64,
+    /// Why the safety gate refused files (each is also counted in `skipped`).
+    pub refused: Vec<String>,
 }
 
 impl DedupeResult {
@@ -239,6 +354,7 @@ impl DedupeResult {
         self.skipped += other.skipped;
         self.failed += other.failed;
         self.space_freed += other.space_freed;
+        self.refused.extend(other.refused);
     }
 
     pub fn total_processed(&self) -> usize {
@@ -275,6 +391,35 @@ mod tests {
     use super::*;
     use tempfile::TempDir;
 
+    /// Index record for a path as the scan would store it; a placeholder
+    /// record for a path that does not exist.
+    fn record(path: &Path) -> FileInfo {
+        FileInfo::from_path(path).unwrap_or_else(|_| FileInfo {
+            path: path.to_path_buf(),
+            size: 0,
+            file_type: String::new(),
+            hash: String::new(),
+            modified: jiff::Timestamp::UNIX_EPOCH,
+        })
+    }
+
+    fn records(paths: &[PathBuf]) -> Vec<FileInfo> {
+        paths.iter().map(|p| record(p)).collect()
+    }
+
+    /// Overwrite a file with same-size content and restore its mtime, so only
+    /// the re-hash can notice the change.
+    fn rewrite_keep_mtime(path: &Path, content: &str) {
+        let mtime = fs::metadata(path).unwrap().modified().unwrap();
+        fs::write(path, content).unwrap();
+        fs::File::options()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(mtime)
+            .unwrap();
+    }
+
     #[test]
     fn test_dedupe_strategy_creation() {
         let delete = DedupeStrategy::Delete;
@@ -300,7 +445,7 @@ mod tests {
         fs::write(&file2, "content").unwrap();
 
         let files = vec![file1.clone(), file2.clone()];
-        let result = engine.process_duplicates(&files).unwrap();
+        let result = engine.process_duplicates(&records(&files)).unwrap();
 
         // In dry run, files should not be deleted
         assert!(file1.exists());
@@ -322,7 +467,7 @@ mod tests {
         fs::write(&file3, "duplicate content").unwrap();
 
         let files = vec![file1.clone(), file2.clone(), file3.clone()];
-        let result = engine.process_duplicates(&files).unwrap();
+        let result = engine.process_duplicates(&records(&files)).unwrap();
 
         // First file should remain, others deleted
         assert!(file1.exists());
@@ -347,7 +492,7 @@ mod tests {
         fs::write(&file2, "content to move").unwrap();
 
         let files = vec![file1.clone(), file2.clone()];
-        let result = engine.process_duplicates(&files).unwrap();
+        let result = engine.process_duplicates(&records(&files)).unwrap();
 
         // First file should remain, second moved
         assert!(file1.exists());
@@ -369,7 +514,7 @@ mod tests {
         // file2 doesn't exist
 
         let files = vec![file1.clone(), file2.clone()];
-        let result = engine.process_duplicates(&files).unwrap();
+        let result = engine.process_duplicates(&records(&files)).unwrap();
 
         assert!(file1.exists());
         assert_eq!(result.deleted, 0);
@@ -388,7 +533,7 @@ mod tests {
         // file1 (original) doesn't exist
 
         let files = vec![file1, file2.clone()];
-        let result = engine.process_duplicates(&files).unwrap();
+        let result = engine.process_duplicates(&records(&files)).unwrap();
 
         assert!(file2.exists()); // Should not be deleted
         assert_eq!(result.deleted, 0);
@@ -413,12 +558,162 @@ mod tests {
         // A read-only directory makes the unlink fail.
         fs::set_permissions(&locked, fs::Permissions::from_mode(0o555)).unwrap();
         let files = vec![file1.clone(), file2.clone()];
-        let result = engine.process_duplicates(&files).unwrap();
+        let result = engine.process_duplicates(&records(&files)).unwrap();
         fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
 
         assert!(file2.exists());
         assert_eq!(result.deleted, 0);
         assert_eq!(result.failed, 1);
+    }
+
+    #[test]
+    fn test_gate_refuses_duplicate_changed_after_scan() {
+        let engine = DedupeEngine::new(DedupeStrategy::Delete, false);
+        let temp_dir = TempDir::new().unwrap();
+        let keep = temp_dir.path().join("a.txt");
+        let dup = temp_dir.path().join("b.txt");
+        fs::write(&keep, "original").unwrap();
+        fs::write(&dup, "original").unwrap();
+        let recs = records(&[keep.clone(), dup.clone()]);
+
+        // Same size, same mtime, different content: only the re-hash sees it.
+        rewrite_keep_mtime(&dup, "modified");
+
+        let result = engine.process_duplicates(&recs).unwrap();
+        assert_eq!(fs::read_to_string(&dup).unwrap(), "modified");
+        assert_eq!(result.deleted, 0);
+        assert_eq!(result.skipped, 1);
+        assert_eq!(result.refused.len(), 1);
+        assert!(
+            result.refused[0].contains("hash mismatch"),
+            "{:?}",
+            result.refused
+        );
+    }
+
+    #[test]
+    fn test_gate_refuses_group_when_kept_file_changed() {
+        let engine = DedupeEngine::new(DedupeStrategy::Delete, false);
+        let temp_dir = TempDir::new().unwrap();
+        let keep = temp_dir.path().join("a.txt");
+        let dup = temp_dir.path().join("b.txt");
+        fs::write(&keep, "original").unwrap();
+        fs::write(&dup, "original").unwrap();
+        let recs = records(&[keep.clone(), dup.clone()]);
+
+        // The kept copy no longer holds the content: deleting the duplicate
+        // would lose it.
+        fs::write(&keep, "something else entirely").unwrap();
+
+        let result = engine.process_duplicates(&recs).unwrap();
+        assert!(dup.exists());
+        assert_eq!(result.deleted, 0);
+        assert_eq!(result.refused.len(), 1);
+        assert!(result.refused[0].contains("Kept file"));
+    }
+
+    #[test]
+    fn test_gate_runs_in_dry_run() {
+        let engine = DedupeEngine::new(DedupeStrategy::Delete, true);
+        let temp_dir = TempDir::new().unwrap();
+        let keep = temp_dir.path().join("a.txt");
+        let dup = temp_dir.path().join("b.txt");
+        fs::write(&keep, "original").unwrap();
+        fs::write(&dup, "original").unwrap();
+        let recs = records(&[keep.clone(), dup.clone()]);
+        fs::write(&dup, "grown since the scan").unwrap();
+
+        let result = engine.process_duplicates(&recs).unwrap();
+        assert_eq!(
+            result.deleted, 0,
+            "dry run must not promise a refused delete"
+        );
+        assert_eq!(result.refused.len(), 1);
+        assert!(result.refused[0].contains("size changed"));
+    }
+
+    #[test]
+    fn test_gate_refuses_stale_index_hash_disagreement() {
+        let engine = DedupeEngine::new(DedupeStrategy::Delete, false);
+        let temp_dir = TempDir::new().unwrap();
+        let keep = temp_dir.path().join("a.txt");
+        let dup = temp_dir.path().join("b.txt");
+        fs::write(&keep, "one").unwrap();
+        fs::write(&dup, "two").unwrap();
+
+        // A stale hash index can group files whose current records differ.
+        let result = engine
+            .process_duplicates(&records(&[keep.clone(), dup.clone()]))
+            .unwrap();
+        assert!(dup.exists());
+        assert_eq!(result.refused.len(), 1);
+        assert!(result.refused[0].contains("stale"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_gate_refuses_symlink_duplicate() {
+        let engine = DedupeEngine::new(DedupeStrategy::Delete, false);
+        let temp_dir = TempDir::new().unwrap();
+        let keep = temp_dir.path().join("a.txt");
+        let target = temp_dir.path().join("target.txt");
+        let link = temp_dir.path().join("b_link.txt");
+        fs::write(&keep, "content").unwrap();
+        fs::write(&target, "content").unwrap();
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+
+        // Record the link as an old scan did: target's hash, link path.
+        let mut link_rec = record(&link);
+        link_rec.hash = record(&target).hash;
+        let result = engine
+            .process_duplicates(&[record(&keep), link_rec])
+            .unwrap();
+
+        assert!(fs::symlink_metadata(&link).is_ok());
+        assert!(target.exists());
+        assert_eq!(result.deleted, 0);
+        assert!(result.refused[0].contains("not a regular file"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_gate_refuses_symlink_as_kept_file() {
+        // R2: a link sorting first must not be kept while its target, the
+        // only real copy, is deleted.
+        let engine = DedupeEngine::new(DedupeStrategy::Delete, false);
+        let temp_dir = TempDir::new().unwrap();
+        let link = temp_dir.path().join("a_link.txt");
+        let target = temp_dir.path().join("b.txt");
+        fs::write(&target, "only copy").unwrap();
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+
+        let result = engine
+            .process_duplicates(&[record(&link), record(&target)])
+            .unwrap();
+
+        assert_eq!(fs::read_to_string(&target).unwrap(), "only copy");
+        assert_eq!(result.deleted, 0);
+        assert!(result.refused[0].contains("Kept file"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_gate_refuses_hard_link_to_kept_file() {
+        let engine = DedupeEngine::new(DedupeStrategy::Delete, false);
+        let temp_dir = TempDir::new().unwrap();
+        let keep = temp_dir.path().join("a.txt");
+        let hard = temp_dir.path().join("b.txt");
+        fs::write(&keep, "content").unwrap();
+        fs::hard_link(&keep, &hard).unwrap();
+
+        let result = engine
+            .process_duplicates(&records(&[keep.clone(), hard.clone()]))
+            .unwrap();
+
+        assert!(hard.exists());
+        assert_eq!(result.deleted, 0);
+        assert_eq!(result.space_freed, 0);
+        assert!(result.refused[0].contains("same device and inode"));
     }
 
     #[test]
@@ -431,6 +726,7 @@ mod tests {
             skipped: 1,
             failed: 0,
             space_freed: 10 * 1024 * 1024, // 10 MB
+            refused: Vec::new(),
         };
 
         assert_eq!(result.total_processed(), 11);
