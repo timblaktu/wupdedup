@@ -1,246 +1,56 @@
-# Testing Infrastructure
+# Testing
 
-## Overview
+All tests run offline and in parallel. Run them from the Nix dev shell (`nix develop -c ...`) so the toolchain matches `nix flake check`.
 
-The wupdedup project has a comprehensive test suite following Rust best practices for Test-Driven Development (TDD). The test infrastructure supports parallel execution, property-based testing, performance benchmarking, and code coverage reporting.
-
-## Test Structure
-
-### Unit Tests
-Located within each module alongside the implementation code:
-- `src/db/mod.rs` - Database operations tests
-- `src/content/mod.rs` - Content type detection tests  
-- `src/storage/local.rs` - Local storage strategy tests
-
-### Integration Tests
-Located in `tests/` directory:
-- `integration_test.rs` - Full stack integration tests
-- `property_tests.rs` - Property-based tests for invariants
-- `common/mod.rs` - Shared test fixtures and utilities
-
-### Benchmarks
-Located in `benches/` directory:
-- `hash_benchmark.rs` - Blake3 hashing performance
-- `db_benchmark.rs` - Database operation performance
-
-## Test Dependencies
-
-```toml
-[dev-dependencies]
-tempfile = "3.14"           # Temporary directories for tests
-pretty_assertions = "1.4"   # Better assertion output
-criterion = "0.5"           # Benchmarking framework
-proptest = "1.5"           # Property-based testing
-rstest = "0.23"            # Parameterized tests
-rstest_reuse = "0.7"       # Reusable test templates
-mockall = "0.13"           # Mocking framework
-serial_test = "3.1"        # Serial test execution
-once_cell = "1.20"         # Lazy statics
-test-case = "3.1"          # Test case generation
-wiremock = "0.6"           # HTTP mocking
-```
-
-## Running Tests
-
-### All Tests
 ```bash
-cargo test
+nix develop -c cargo test                      # everything (a few seconds once built)
+nix develop -c cargo nextest run               # same tests, one process per test
+nix develop -c cargo test --lib                # unit tests only
+nix develop -c cargo test --test cli_test      # one integration suite
+nix develop -c cargo test scan_is_reproducible # one test by name
+nix develop -c cargo bench                     # benchmarks (not run by cargo test)
+nix flake check                                # build, clippy, doc, nextest, fmt (the CI gate)
 ```
 
-### Unit Tests Only
+`cargo test -- --list` prints every test; there are no `#[ignore]`d tests.
+
+## Suites
+
+| Where | What |
+|---|---|
+| `src/**` (`#[cfg(test)]` modules; `src/db/tests.rs`) | Unit tests: config loading and layering, MIME detection, the index (schema, versioning, read-only open, pruning, queries), the dedupe safety gate and every strategy, SmugMug error paths against a local TCP port, the mock strategy, logging level parsing, profiler |
+| `tests/integration_test.rs` | Scans through `LocalStrategy` into a real index file: layouts, duplicates, nesting, special characters, large and zero-byte files, symlinks, permission errors, overlapping roots, rescans, persistence |
+| `tests/cli_test.rs` | The `wupdedup` binary end to end (`assert_cmd`): scan, stats, dedupe report/dry-run/`--yes` per strategy, safety-gate refusals, exit codes, config file / env / flag precedence |
+| `tests/property_tests.rs` | `proptest` properties of the index (consistency against a model, concurrent buckets, put/delete interleaving; 32 cases each) and of MIME detection (64 cases), plus `scan_is_reproducible` |
+| `tests/smugmug_mock_test.rs` | The mock SmugMug source through the index |
+| `tests/common/mod.rs` | `TestFixture` (temp dir with the index outside the scanned root, standard layouts, duplicate sets, DB lookups), `TestScenarioBuilder`, hash assertions |
+| `benches/` | criterion: `scan_benchmark` (end-to-end scan of 1000 small files and of one 100 MB file), `db_benchmark` (index writes, queries, concurrency), `hash_benchmark` (BLAKE3 alone) |
+
+## Conventions
+
+- Every test uses its own `tempfile` directory or `DB::open_in_memory()`. Nothing needs to run serially.
+- CLI tests start the binary through the `wupdedup(cwd)` helper in `tests/cli_test.rs`, which clears the environment and sets the working directory to the test's temp dir, so a developer's `config.toml`, `.env` or `WUPDEDUP_*` variables cannot change results.
+- Do not mutate the process environment in tests (`std::env::set_var` is `unsafe` in edition 2024 and races with parallel tests). Use `Config::load_from(dir, Some(env_map))` for config tests, or `Command::env` in CLI tests.
+- No wall-clock assertions in tests. Timing belongs in `benches/`.
+- Test wupdedup's own behaviour, not `std` or `blake3`.
+- Dependencies are built with `opt-level = 2` in the dev profile (`Cargo.toml`), which keeps SQLite and BLAKE3 fast in tests; the crate itself stays at `opt-level = 0`.
+
+Dev dependencies: `tempfile`, `pretty_assertions`, `proptest`, `assert_cmd`, `predicates`, `criterion`, `serde_json` (FileInfo round-trip tests).
+
+## Benchmarks
+
 ```bash
-cargo test --lib
+nix develop -c cargo bench --bench scan_benchmark
+nix develop -c cargo bench -- --save-baseline before   # then, after a change:
+nix develop -c cargo bench -- --baseline before
 ```
 
-### Integration Tests Only
-```bash
-cargo test --test '*'
-```
+Results go to `target/criterion/` (or `$CRITERION_HOME`, `./.criterion` in the dev shell).
 
-### Property Tests
-```bash
-cargo test --test property_tests
-```
+## Coverage
 
-### With Output
-```bash
-cargo test -- --nocapture
-```
+`scripts/test_coverage.sh` runs `cargo tarpaulin` (installing it with `cargo install` if missing) and writes `tarpaulin-report.html` and `cobertura.xml`.
 
-### Specific Test
-```bash
-cargo test test_scan_empty_directory
-```
+## CI
 
-### Ignored Tests (Slow)
-```bash
-cargo test -- --ignored
-```
-
-### Parallel Execution
-Tests run in parallel by default. Use `#[serial]` attribute for tests requiring exclusive access.
-
-## Test Fixtures
-
-### TestFixture
-Main test fixture providing:
-- Temporary directory management
-- Database initialization
-- File creation utilities
-- Standard test layouts
-- Duplicate file scenarios
-
-Example usage:
-```rust
-let fixture = TestFixture::new()?.with_db()?;
-fixture.create_standard_layout()?;
-```
-
-### TestScenarioBuilder
-Builder pattern for complex test scenarios:
-```rust
-let fixture = TestScenarioBuilder::new()?
-    .with_files(1000)
-    .with_duplicate_group(vec!["file1.txt", "file2.txt"])
-    .build()?;
-```
-
-## Property-Based Testing
-
-Using `proptest` for testing invariants:
-- Hash determinism
-- Collision resistance
-- Database consistency
-- Path handling robustness
-- Concurrent operation safety
-
-Example:
-```rust
-proptest! {
-    #[test]
-    fn prop_hash_deterministic(
-        content in prop::collection::vec(any::<u8>(), 0..1000)
-    ) {
-        // Test that same content always produces same hash
-    }
-}
-```
-
-## Performance Testing
-
-### Running Benchmarks
-```bash
-cargo bench
-```
-
-### Specific Benchmark
-```bash
-cargo bench hash_benchmark
-```
-
-### With HTML Report
-```bash
-cargo bench -- --save-baseline before
-# Make changes
-cargo bench -- --baseline before
-```
-
-## Code Coverage
-
-### Generate Coverage Report
-```bash
-./scripts/test_coverage.sh
-```
-
-### Coverage Reports
-- HTML: `tarpaulin-report.html`
-- XML: `cobertura.xml`
-
-### CI Integration
-GitHub Actions workflow automatically:
-- Runs tests on multiple platforms (Linux, macOS, Windows)
-- Tests against stable, beta, and nightly Rust
-- Generates and uploads coverage to Codecov
-- Runs clippy and formatting checks
-
-## Testing Best Practices
-
-### 1. Test Organization
-- Keep unit tests close to implementation
-- Use descriptive test names
-- Group related tests in modules
-
-### 2. Test Data
-- Use fixtures for consistent test data
-- Create minimal reproducible scenarios
-- Clean up resources in Drop implementations
-
-### 3. Assertions
-- Use specific assertions (`assert_eq!` over `assert!`)
-- Include context in assertion messages
-- Test both success and failure cases
-
-### 4. Performance
-- Use `#[ignore]` for slow tests
-- Parallelize where possible
-- Mock expensive operations
-
-### 5. Coverage Goals
-- Aim for >80% code coverage
-- Focus on critical paths
-- Test edge cases and error conditions
-
-## Common Test Patterns
-
-### Testing Async Code
-```rust
-#[tokio::test]
-async fn test_async_operation() -> Result<()> {
-    let result = async_function().await?;
-    assert_eq!(result, expected);
-    Ok(())
-}
-```
-
-### Testing File Operations
-```rust
-let temp_dir = tempdir()?;
-let file_path = temp_dir.path().join("test.txt");
-fs::write(&file_path, b"content")?;
-```
-
-### Testing Database Operations
-```rust
-let db = DB::init(":memory:")?;
-let bucket = db.bucket("test")?;
-bucket.put("key", b"value")?;
-```
-
-### Testing Concurrent Operations
-```rust
-#[test]
-#[serial]
-fn test_exclusive_access() {
-    // Test requiring exclusive access
-}
-```
-
-## Troubleshooting
-
-### Test Failures
-1. Run with `--nocapture` to see output
-2. Use `RUST_BACKTRACE=1` for stack traces
-3. Run single test in isolation
-4. Check for race conditions in parallel tests
-
-### Flaky Tests
-1. Use `#[serial]` for tests with shared state
-2. Ensure proper cleanup in Drop
-3. Avoid time-dependent assertions
-4. Mock external dependencies
-
-### Performance Issues
-1. Use `#[ignore]` for slow tests
-2. Reduce test data size
-3. Mock expensive operations
-4. Profile with `cargo test -- --profile`
+`nix flake check` is the gate: it builds the crate and runs clippy (`--all-targets -D warnings`), rustdoc, nextest and rustfmt. `.github/workflows/test.yml` predates the flake (OS/toolchain matrix, deprecated actions) and is due to be replaced by a thin workflow that runs `nix flake check`.
