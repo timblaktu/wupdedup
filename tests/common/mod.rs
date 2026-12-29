@@ -101,6 +101,7 @@ impl TestFixture {
         Config {
             log_level: "debug".to_string(),
             db_file: self.db_path.to_string_lossy().to_string(),
+            journal_file: None,
             local: Some(LocalConfig {
                 root_path: self.root_path.clone(),
             }),

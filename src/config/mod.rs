@@ -8,6 +8,11 @@ use tracing::debug;
 pub struct Config {
     pub log_level: String,
     pub db_file: String,
+    /// Action journal written by `apply` (a separate SQLite file that
+    /// survives deleting the index). None: [`Config::journal_path`]'s
+    /// default, `<db_file>.journal.db`.
+    #[serde(default)]
+    pub journal_file: Option<String>,
     pub profile: ProfileConfig,
     pub local: Option<LocalConfig>,
     pub smugmug: Option<SmugMugConfig>,
@@ -61,6 +66,10 @@ pub struct RcloneConfig {
     /// `~/.config/rclone/rclone.conf`).
     #[serde(default)]
     pub config_file: Option<PathBuf>,
+    /// Allow `apply` to delete and move files on this remote. Default
+    /// false: actions on the remote are refused.
+    #[serde(default)]
+    pub read_write: bool,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -104,6 +113,14 @@ pub const DEFAULT_DB_FILE: &str = "wupdedup.db";
 pub const ENV_PREFIX: &str = "WUPDEDUP";
 
 impl Config {
+    /// The journal file: `journal_file` when set, else `<db_file>.journal.db`.
+    pub fn journal_path(&self) -> PathBuf {
+        match &self.journal_file {
+            Some(path) => PathBuf::from(path),
+            None => PathBuf::from(format!("{}.journal.db", self.db_file)),
+        }
+    }
+
     /// Load the configuration, lowest precedence first: built-in defaults,
     /// `config.{toml,yaml,json,...}`, `config.local.*` (both optional, in
     /// the current directory), then `WUPDEDUP_*` environment variables
@@ -152,6 +169,7 @@ impl Default for Config {
         Self {
             log_level: "info".to_string(),
             db_file: DEFAULT_DB_FILE.to_string(),
+            journal_file: None,
             profile: ProfileConfig::default(),
             local: None,
             smugmug: None,
@@ -174,6 +192,21 @@ mod tests {
         assert!(config.local.is_none());
         assert!(config.smugmug.is_none());
         assert!(config.rclone.is_empty());
+        assert_eq!(
+            config.journal_path(),
+            PathBuf::from("wupdedup.db.journal.db")
+        );
+    }
+
+    #[test]
+    fn test_journal_file_overrides_the_default_path() {
+        let dir = TempDir::new().unwrap();
+        let config = Config::load_from(
+            dir.path(),
+            env(&[("WUPDEDUP_JOURNAL_FILE", "/j/actions.db")]),
+        )
+        .unwrap();
+        assert_eq!(config.journal_path(), PathBuf::from("/j/actions.db"));
     }
 
     #[test]
@@ -287,7 +320,7 @@ mod tests {
             dir.path().join("config.toml"),
             "[[rclone]]\nname = \"gdrive\"\nremote = \"gdrive:Photos\"\n\n\
              [[rclone]]\nname = \"nas\"\nremote = \"nas:\"\nhash_types = [\"md5\", \"sha1\"]\n\
-             config_file = \"/etc/rclone.conf\"\n",
+             config_file = \"/etc/rclone.conf\"\nread_write = true\n",
         )
         .unwrap();
         let config = Config::load_from(dir.path(), env(&[])).unwrap();
@@ -299,12 +332,14 @@ mod tests {
                     remote: "gdrive:Photos".into(),
                     hash_types: vec![],
                     config_file: None,
+                    read_write: false,
                 },
                 RcloneConfig {
                     name: "nas".into(),
                     remote: "nas:".into(),
                     hash_types: vec!["md5".into(), "sha1".into()],
                     config_file: Some(PathBuf::from("/etc/rclone.conf")),
+                    read_write: true,
                 },
             ]
         );
