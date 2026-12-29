@@ -3,18 +3,18 @@
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
-    
+
     # Modern Rust toolchain management
     fenix = {
       url = "github:nix-community/fenix";
       inputs.nixpkgs.follows = "nixpkgs";
     };
-    
+
     # Advanced Rust build system with incremental builds
     crane = {
       url = "github:ipetkov/crane";
     };
-    
+
     # Utilities for multi-system builds
     flake-utils.url = "github:numtide/flake-utils";
   };
@@ -23,12 +23,21 @@
     flake-utils.lib.eachDefaultSystem (system:
       let
         pkgs = nixpkgs.legacyPackages.${system};
-        
+
         # Use stable Rust toolchain via Fenix
         toolchain = fenix.packages.${system}.stable.toolchain;
-        
+
         # Create crane library with our toolchain
         craneLib = (crane.mkLib pkgs).overrideToolchain toolchain;
+
+        # WORKAROUND: since Rust 1.90, x86_64-unknown-linux-gnu links with the
+        # bundled rust-lld by default. That bypasses the Nix ld-wrapper, so
+        # binaries get no RUNPATH to Nix store libs and fail at runtime with
+        # "error while loading shared libraries: libssl.so.3" (cargo test exit
+        # 127). Opt back into the system linker. The flag is only stable on
+        # x86_64/loongarch64 linux-gnu. Remove once the toolchain/crane handle
+        # rust-lld rpaths under Nix (TODO: re-check on each toolchain bump).
+        linkerRustflags = pkgs.lib.optionalString (system == "x86_64-linux") "-C linker-features=-lld";
 
         # Common build arguments shared across all derivations
         commonArgs = {
@@ -37,27 +46,27 @@
 
           # Build-time dependencies
           nativeBuildInputs = with pkgs; [
-            pkg-config  # Required for OpenSSL detection
+            pkg-config # Required for OpenSSL detection
           ];
 
           # Runtime dependencies and system libraries
           buildInputs = with pkgs; [
-            openssl  # Required by reqwest default features and object_store
-          ] ++ pkgs.lib.optionals pkgs.stdenv.isDarwin [
+            openssl # Required by reqwest default features and object_store
+          ] ++ pkgs.lib.optionals pkgs.stdenv.hostPlatform.isDarwin [
             # macOS-specific dependencies
+            # Security/SystemConfiguration frameworks come with the default
+            # Darwin SDK; darwin.apple_sdk.frameworks was removed from nixpkgs.
             pkgs.libiconv
-            pkgs.darwin.apple_sdk.frameworks.Security
-            pkgs.darwin.apple_sdk.frameworks.SystemConfiguration
           ];
 
           # Essential environment variables for OpenSSL detection
           PKG_CONFIG_PATH = "${pkgs.openssl.dev}/lib/pkgconfig";
-          
+
           # Performance optimization for parallel builds
-          CARGO_BUILD_JOBS = toString (if pkgs.stdenv.isDarwin then 8 else 16);
-          
+          CARGO_BUILD_JOBS = toString (if pkgs.stdenv.hostPlatform.isDarwin then 8 else 16);
+
           # Enforce warning-free builds (will fail on any warnings)
-          RUSTFLAGS = "-D warnings";
+          RUSTFLAGS = "-D warnings ${linkerRustflags}";
         };
 
         # Build just the dependencies (for faster incremental builds)
@@ -70,10 +79,10 @@
           inherit cargoArtifacts;
           pname = "wupdedup";
           version = "0.1.0";
-          
+
           # Set the nix shell name for proper prompt detection
           name = "wupdedup";
-          
+
           # Additional metadata
           meta = with pkgs.lib; {
             description = "A high-performance file deduplication and multicloud storage management tool";
@@ -107,7 +116,7 @@
         wupdedup-fmt = craneLib.cargoFmt {
           inherit (commonArgs) src;
         };
-        
+
       in
       {
         packages = {
@@ -117,11 +126,11 @@
 
         # All checks that run in CI
         checks = {
-          inherit 
-            wupdedup 
-            wupdedup-clippy 
-            wupdedup-doc 
-            wupdedup-nextest 
+          inherit
+            wupdedup
+            wupdedup-clippy
+            wupdedup-doc
+            wupdedup-nextest
             wupdedup-fmt;
         };
 
@@ -129,39 +138,40 @@
         devShells.default = craneLib.devShell {
           # Inherit all build inputs from the package
           inputsFrom = [ wupdedup ];
-          
+
           # Set shell name for prompt detection
           name = "wupdedup";
-          
+
           # Additional development tools
           packages = with pkgs; [
             # Enhanced development workflow
-            cargo-watch        # Auto-rebuild on file changes
-            cargo-edit         # cargo add/rm/upgrade commands
-            cargo-expand       # View macro expansions
-            cargo-audit        # Security vulnerability scanning
-            cargo-outdated     # Check for outdated dependencies
-            
+            cargo-watch # Auto-rebuild on file changes
+            cargo-edit # cargo add/rm/upgrade commands
+            cargo-expand # View macro expansions
+            cargo-audit # Security vulnerability scanning
+            cargo-outdated # Check for outdated dependencies
+            cargo-machete # Find unused dependencies
+
             # Testing and benchmarking
-            cargo-nextest      # Faster test runner
-            criterion          # Already in Cargo.toml but useful as standalone tool
-            
+            cargo-nextest # Faster test runner
+            criterion # Already in Cargo.toml but useful as standalone tool
+
             # Code quality and analysis
-            rust-analyzer      # IDE language server
-            rustfmt           # Code formatting
-            clippy            # Linting
-            
+            rust-analyzer # IDE language server
+            rustfmt # Code formatting
+            clippy # Linting
+
             # Performance profiling (relevant for file deduplication)
-            valgrind          # Memory debugging
-            perf-tools        # CPU profiling
-            hyperfine         # Command-line benchmarking
-            
+            valgrind # Memory debugging
+            perf-tools # CPU profiling
+            hyperfine # Command-line benchmarking
+
             # Development utilities
-            just              # Command runner (if using justfile)
-            direnv            # Automatic environment loading
-            
+            just # Command runner (if using justfile)
+            direnv # Automatic environment loading
+
             # Optional: Database tools (for redb inspection)
-            sqlite            # In case you need DB compatibility tools
+            sqlite # In case you need DB compatibility tools
           ];
 
           # Development environment variables
@@ -187,28 +197,29 @@
           # Development-specific environment variables
           RUST_BACKTRACE = "1";
           RUST_LOG = "debug";
-          
+
           # Provide rust source for IDE navigation
           RUST_SRC_PATH = "${toolchain}/lib/rustlib/src/rust/library";
-          
+
           # Optimize for development builds
-          CARGO_PROFILE_DEV_DEBUG = "1";  # Include debug symbols
-          CARGO_INCREMENTAL = "1";        # Enable incremental compilation
-          
+          CARGO_PROFILE_DEV_DEBUG = "1"; # Include debug symbols
+          CARGO_INCREMENTAL = "1"; # Enable incremental compilation
+
           # Test configuration
-          RUST_TEST_THREADS = "1";        # Avoid parallel test conflicts if needed
-          
+          RUST_TEST_THREADS = "1"; # Avoid parallel test conflicts if needed
+
           # Benchmarking configuration
           CRITERION_HOME = "./.criterion"; # Store benchmark results locally
-          
+
           # Override RUSTFLAGS for development (allow warnings during development)
-          RUSTFLAGS = "-D unused-imports -D unused-variables"; # Still deny some critical warnings
+          RUSTFLAGS = "-D unused-imports -D unused-variables ${linkerRustflags}"; # Still deny some critical warnings
         };
 
         # Minimal shell for CI environments
         devShells.ci = craneLib.devShell {
           inputsFrom = [ wupdedup ];
           name = "wupdedup-ci";
+          RUSTFLAGS = linkerRustflags;
           packages = with pkgs; [
             cargo-nextest
             cargo-audit
@@ -219,6 +230,7 @@
         devShells.perf = craneLib.devShell {
           inputsFrom = [ wupdedup ];
           name = "wupdedup-perf";
+          RUSTFLAGS = linkerRustflags;
           packages = with pkgs; [
             cargo-nextest
             valgrind
@@ -227,7 +239,7 @@
             flamegraph
             cargo-flamegraph
           ];
-          
+
           shellHook = ''
             export name="wupdedup-perf"
             echo "🚀 Performance testing environment loaded"

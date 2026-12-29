@@ -393,13 +393,14 @@ mod tests {
 
     #[test]
     fn test_dedupe_result_summary() {
-        let mut result = DedupeResult::default();
-        result.deleted = 5;
-        result.moved = 3;
-        result.symlinked = 2;
-        result.archived = 1;
-        result.skipped = 1;
-        result.space_freed = 10 * 1024 * 1024; // 10 MB
+        let result = DedupeResult {
+            deleted: 5,
+            moved: 3,
+            symlinked: 2,
+            archived: 1,
+            skipped: 1,
+            space_freed: 10 * 1024 * 1024, // 10 MB
+        };
 
         assert_eq!(result.total_processed(), 11);
         assert!(result.summary().contains("11 files"));
