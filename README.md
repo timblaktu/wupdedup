@@ -96,6 +96,18 @@ db_file = "wupdedup.db"
 root_path = "/path/to/photos"
 ```
 
+Remotes are scanned through [rclone](https://rclone.org), which holds all cloud credentials in its own config; wupdedup stores none. One `[[rclone]]` table per remote:
+
+```toml
+[[rclone]]
+name = "gdrive"              # bucket name in the index
+remote = "gdrive:Photos"     # any rclone path: remote:, remote:dir, :local:/dir
+hash_types = ["md5"]         # optional; default: the first of md5, sha1, sha256 the backend lists
+config_file = "/path/rclone.conf"  # optional; default: rclone's own config
+```
+
+Listing uses the provider's stored hashes (`rclone lsjson --hash`) and never downloads; files on backends without hashes are counted as needing a download. Remote sources are read-only. rclone >= 1.72 must be on PATH (the Nix package and dev shell provide it), or set `WUPDEDUP_RCLONE` to the binary.
+
 `wupdedup scan` without `--local`, or `wupdedup` with no command, scans every configured source. A `[smugmug]` section is accepted (see `config.smugmug.example.toml`), but only `mock_mode = true` works today: the real client has no OAuth signing yet and fails with an error.
 
 ## Limitations
@@ -108,7 +120,7 @@ root_path = "/path/to/photos"
 
 Planned, not implemented:
 
-- Cloud and remote sources through rclone (including SmugMug), and archives (zip/tar) as sources.
+- SmugMug through rclone, changes to remote sources, and archives (zip/tar) as sources.
 - A plan/apply workflow: write the intended actions to a reviewable plan, then apply it.
 - Near-duplicate detection for photos (perceptual hashing). The unused `image`/`image_hasher` dependencies were removed until this is designed.
 
