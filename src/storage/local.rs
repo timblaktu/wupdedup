@@ -1,4 +1,4 @@
-use anyhow::Result;
+use anyhow::{Context, Result};
 use async_trait::async_trait;
 use blake3::Hasher;
 use rayon::prelude::*;
@@ -23,57 +23,90 @@ impl LocalStrategy {
     }
 
     fn process_file(&self, entry: &DirEntry) -> Result<FileInfo> {
-        let path = entry.path();
-        let metadata = entry.metadata()?;
-
-        // Get file type
-        let file_type = content::get_type(path)?;
-
-        // Calculate Blake3 hash
-        let hash = self.calculate_hash(path)?;
-
-        Ok(FileInfo {
-            path: path.to_path_buf(),
-            size: metadata.len(),
-            file_type,
-            hash,
-            modified: jiff::Timestamp::try_from(metadata.modified()?)?,
-        })
+        FileInfo::from_path(entry.path())
     }
 
-    fn calculate_hash(&self, path: &Path) -> Result<String> {
-        let mut file = fs::File::open(path)?;
-        let mut hasher = Hasher::new();
-
-        // Read file in chunks for better performance
-        let mut buffer = vec![0u8; 65536]; // 64KB chunks
-        loop {
-            let bytes_read = file.read(&mut buffer)?;
-            if bytes_read == 0 {
-                break;
+    /// Refuse a root that is an ancestor or a descendant of a different root
+    /// already indexed in the same bucket. Keys are canonical absolute paths,
+    /// so rescanning the same root is fine; a nested root would mix two
+    /// scans of the same files under different roots.
+    fn check_overlap(root: &Path, bucket: &crate::db::Bucket) -> Result<()> {
+        for existing in bucket.scan_roots()? {
+            if existing != root && (root.starts_with(&existing) || existing.starts_with(root)) {
+                anyhow::bail!(
+                    "Scan root {} overlaps {}, which is already indexed in bucket '{}'. \
+                     Rescan {} itself, or use a separate --db-file.",
+                    root.display(),
+                    existing.display(),
+                    bucket.name(),
+                    existing.display()
+                );
             }
-            hasher.update(&buffer[..bytes_read]);
         }
-
-        Ok(hasher.finalize().to_hex().to_string())
+        Ok(())
     }
+}
+
+/// BLAKE3 hash of a file's content, as lowercase hex.
+pub fn hash_file(path: &Path) -> Result<String> {
+    let mut file = fs::File::open(path)?;
+    let mut hasher = Hasher::new();
+
+    // Read file in chunks for better performance
+    let mut buffer = vec![0u8; 65536]; // 64KB chunks
+    loop {
+        let bytes_read = file.read(&mut buffer)?;
+        if bytes_read == 0 {
+            break;
+        }
+        hasher.update(&buffer[..bytes_read]);
+    }
+
+    Ok(hasher.finalize().to_hex().to_string())
 }
 
 #[async_trait]
 impl StorageStrategy for LocalStrategy {
     async fn scan_tree(&self, context: &mut StorageStrategyContext) -> Result<()> {
-        info!("Scanning local tree at: {:?}", self.config.root_path);
+        // Canonicalize the root so every key is an absolute path without
+        // symlinked components: the same file reached through a relative and
+        // an absolute root then maps to one key.
+        let root = fs::canonicalize(&self.config.root_path).with_context(|| {
+            format!(
+                "Failed to resolve scan root {}",
+                self.config.root_path.display()
+            )
+        })?;
+        info!("Scanning local tree at: {:?}", root);
 
-        // Collect all file entries first
-        let entries: Vec<DirEntry> = WalkDir::new(&self.config.root_path)
+        if let Some(bucket) = &context.bucket {
+            Self::check_overlap(&root, bucket)?;
+        }
+
+        // Collect regular files only. With follow_links(false) the entry's
+        // file type comes from lstat, so symlinks, sockets, FIFOs and device
+        // nodes are skipped instead of being indexed with their target's hash.
+        let mut skipped_non_regular = 0usize;
+        let entries: Vec<DirEntry> = WalkDir::new(&root)
             .follow_links(false)
             .into_iter()
             .filter_map(|e| e.ok())
             .filter(|e| !e.file_type().is_dir())
+            .filter(|e| {
+                let regular = e.file_type().is_file();
+                if !regular {
+                    debug!("Skipping non-regular file: {:?}", e.path());
+                    skipped_non_regular += 1;
+                }
+                regular
+            })
             .collect();
 
         let total_files = entries.len();
-        info!("Found {} files to process", total_files);
+        info!(
+            "Found {} regular files to process ({} non-regular entries skipped)",
+            total_files, skipped_non_regular
+        );
 
         // Process files in parallel using rayon
         let file_infos: Vec<FileInfo> = entries
@@ -92,6 +125,7 @@ impl StorageStrategy for LocalStrategy {
 
         // Store results in database if bucket is available
         if let Some(bucket) = &context.bucket {
+            bucket.add_scan_root(&root)?;
             for info in &file_infos {
                 let key = info.path.to_string_lossy();
                 let value = serde_json::to_vec(&info)?;
@@ -124,13 +158,28 @@ impl StorageStrategy for LocalStrategy {
     }
 }
 
-#[derive(Debug, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct FileInfo {
     pub path: PathBuf,
     pub size: u64,
     pub file_type: String,
     pub hash: String,
     pub modified: jiff::Timestamp,
+}
+
+impl FileInfo {
+    /// Index record for the file at `path` as it is on disk right now.
+    /// Size and mtime come from lstat, so a symlink is described as itself.
+    pub fn from_path(path: &Path) -> Result<Self> {
+        let metadata = fs::symlink_metadata(path)?;
+        Ok(FileInfo {
+            path: path.to_path_buf(),
+            size: metadata.len(),
+            file_type: content::get_type(path)?,
+            hash: hash_file(path)?,
+            modified: jiff::Timestamp::try_from(metadata.modified()?)?,
+        })
+    }
 }
 
 #[cfg(test)]

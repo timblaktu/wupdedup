@@ -613,3 +613,54 @@ fn test_dedupe_failed_action_exits_non_zero() -> Result<()> {
 
     Ok(())
 }
+
+#[test]
+fn test_same_tree_scanned_via_relative_and_absolute_root() -> Result<()> {
+    let temp_dir = TempDir::new()?;
+    let test_dir = temp_dir.path().join("test_files");
+    fs::create_dir_all(&test_dir)?;
+    fs::write(test_dir.join("one.txt"), "first file")?;
+    fs::write(test_dir.join("two.txt"), "second file")?;
+
+    let db_file = temp_dir.path().join("test.db");
+
+    // Relative root, resolved against the working directory.
+    Command::cargo_bin("wupdedup")?
+        .current_dir(temp_dir.path())
+        .arg("--db-file")
+        .arg(&db_file)
+        .arg("scan")
+        .arg("--local")
+        .arg("test_files")
+        .assert()
+        .success();
+
+    // Absolute root for the same tree.
+    Command::cargo_bin("wupdedup")?
+        .current_dir(temp_dir.path())
+        .arg("--db-file")
+        .arg(&db_file)
+        .arg("scan")
+        .arg("--local")
+        .arg(&test_dir)
+        .assert()
+        .success();
+
+    // Both scans map to the same canonical keys: no file is its own duplicate.
+    Command::cargo_bin("wupdedup")?
+        .current_dir(temp_dir.path())
+        .arg("--db-file")
+        .arg(&db_file)
+        .arg("dedupe")
+        .arg("--strategy")
+        .arg("delete")
+        .arg("--yes")
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("No duplicate files found"));
+
+    assert!(test_dir.join("one.txt").exists());
+    assert!(test_dir.join("two.txt").exists());
+
+    Ok(())
+}

@@ -9,6 +9,8 @@ use tracing::{debug, info};
 const HASH_INDEX: TableDefinition<&str, &str> = TableDefinition::new("idx_hash");
 const SIZE_INDEX: TableDefinition<&str, &str> = TableDefinition::new("idx_size");
 const TYPE_INDEX: TableDefinition<&str, &str> = TableDefinition::new("idx_type");
+// Canonical scan roots per bucket, keyed "bucket:root" with the root as value
+const SCAN_ROOTS: TableDefinition<&str, &str> = TableDefinition::new("scan_roots");
 
 // Metadata for indexing
 #[derive(Debug, Clone)]
@@ -41,6 +43,7 @@ impl DB {
             let _hash_idx = write_txn.open_table(HASH_INDEX)?;
             let _size_idx = write_txn.open_table(SIZE_INDEX)?;
             let _type_idx = write_txn.open_table(TYPE_INDEX)?;
+            let _scan_roots = write_txn.open_table(SCAN_ROOTS)?;
         }
         write_txn.commit()?;
 
@@ -84,6 +87,39 @@ pub struct Bucket {
 }
 
 impl Bucket {
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// Scan roots recorded for this bucket.
+    pub fn scan_roots(&self) -> Result<Vec<std::path::PathBuf>> {
+        let read_txn = self.database.begin_read()?;
+        let table = read_txn.open_table(SCAN_ROOTS)?;
+        let prefix = format!("{}:", self.name);
+        let mut roots = Vec::new();
+        for item in table.range(prefix.as_str()..)? {
+            let (key, root) = item?;
+            if !key.value().starts_with(&prefix) {
+                break;
+            }
+            roots.push(std::path::PathBuf::from(root.value()));
+        }
+        Ok(roots)
+    }
+
+    /// Record a scan root for this bucket (idempotent).
+    pub fn add_scan_root(&self, root: &Path) -> Result<()> {
+        let root = root.to_string_lossy();
+        let key = format!("{}:{}", self.name, root);
+        let write_txn = self.database.begin_write()?;
+        {
+            let mut table = write_txn.open_table(SCAN_ROOTS)?;
+            table.insert(key.as_str(), root.as_ref())?;
+        }
+        write_txn.commit()?;
+        Ok(())
+    }
+
     #[allow(dead_code)] // Public API - will be used by future storage backends
     pub fn put(&self, key: &str, value: &[u8]) -> Result<()> {
         self.put_with_indexes(key, value, None)
