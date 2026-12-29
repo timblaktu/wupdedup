@@ -6,7 +6,11 @@
 //! `--hash` makes the local backend compute every algorithm it knows, about
 //! 15x slower, see `docs/rclone-analysis-2026.md`). `lsjson --hash` never
 //! downloads, so on backends without hashes entries arrive with none: those
-//! files "need download" and are counted, not fetched.
+//! files "need download" and are counted, not fetched. For the same reason
+//! rclone entries carry no capture metadata ([`crate::media`]): reading
+//! EXIF would mean a download per photo, so remote files take no part in
+//! same-moment review groups until a later task streams them through
+//! `open` (P13 hashes pixels that way).
 //!
 //! Index key scheme: an entry's path is the full rclone path of the object,
 //! `<root>/<Path>` (`photos:2024/a.jpg`, `:local:/data/a.jpg`), so `open`

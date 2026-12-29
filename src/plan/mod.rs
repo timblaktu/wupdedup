@@ -7,7 +7,8 @@
 //! and one action per other copy. Each action carries the evidence it relies
 //! on (size, digests and mtime as indexed) and a stable id derived from its
 //! content. The `review` section lists findings for a human (similar but
-//! not identical files, P12/P13); `apply` never executes it.
+//! not identical files: same-moment groups since P12, perceptual hashes in
+//! P13); `apply` never executes it.
 //!
 //! The plan id is the BLAKE3 hash of the plan file's bytes: editing a plan
 //! (removing an action, choosing another file to keep) makes a new plan.
@@ -196,6 +197,11 @@ pub struct Group {
 /// A finding for a human: never executed by `apply`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ReviewItem {
+    /// Stable id of the finding (for `same-moment`: a hash of the moment
+    /// and camera, [`crate::similarity::MomentKey::id`]). Optional in files
+    /// written by hand.
+    #[serde(default)]
+    pub id: String,
     /// What kind of finding (`same-moment`, `similar-image`, ...).
     pub kind: String,
     /// Why the files are listed.
@@ -484,6 +490,10 @@ pub fn finish_groups(groups: &mut [Group]) {
 /// `DB::cross_source_groups` only. Local rows without a BLAKE3
 /// digest or mtime cannot be verified by `apply` and are left out. Move and
 /// archive targets are made absolute here.
+///
+/// The `review` section gets the same-moment groups of every source
+/// ([`crate::similarity`]): files captured at one moment by one camera with
+/// different content. They are never actions.
 pub fn build_plan(db: &DB, strategy: &DedupeStrategy) -> Result<Plan> {
     let strategy = match strategy {
         DedupeStrategy::Move(dir) => DedupeStrategy::Move(std::path::absolute(dir)?),
@@ -541,6 +551,7 @@ pub fn build_plan(db: &DB, strategy: &DedupeStrategy) -> Result<Plan> {
         }
     }
     finish_groups(&mut plan.groups);
+    plan.review = crate::similarity::same_moment_review(db)?;
     Ok(plan)
 }
 

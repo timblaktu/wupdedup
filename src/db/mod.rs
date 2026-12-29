@@ -17,19 +17,21 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 use tracing::{debug, info};
 
+use crate::media::{Capture, CaptureKind};
+
 mod query;
 mod writer;
 
 #[cfg(test)]
 mod tests;
 
-pub use query::{CrossSourceGroup, DuplicateGroup, PREFERRED_ALGOS, SourcedRow};
+pub use query::{CapturedFile, CrossSourceGroup, DuplicateGroup, PREFERRED_ALGOS, SourcedRow};
 pub use writer::{ScanSummary, ScanWriter};
 
 /// `PRAGMA application_id` of a wupdedup index: ASCII "wupd".
 pub const APPLICATION_ID: i32 = 0x7775_7064;
 /// `PRAGMA user_version`; bump on any change to `schema.sql`.
-pub const SCHEMA_VERSION: i32 = 3;
+pub const SCHEMA_VERSION: i32 = 4;
 
 const SCHEMA: &str = include_str!("schema.sql");
 
@@ -60,6 +62,9 @@ pub struct FileRow {
     /// Extra metadata as a JSON object (e.g. the Google Takeout sidecar of
     /// an archive member: `{"sidecar": <member>, "takeout": {...}}`).
     pub meta: Option<String>,
+    /// Capture time and camera (the `captures` table), for photos and
+    /// videos whose metadata the scan read.
+    pub capture: Option<Capture>,
     /// `(algo, lowercase hex digest)` pairs, at most one per algo.
     pub hashes: Vec<(String, String)>,
 }
@@ -338,13 +343,38 @@ fn file_row_at(r: &rusqlite::Row<'_>, at: usize) -> rusqlite::Result<(i64, FileR
             object_id: r.get(at + 7)?,
             provenance: r.get(at + 8)?,
             meta: r.get(at + 9)?,
+            capture: None,
             hashes: Vec::new(),
         },
     ))
 }
 
-/// Fill in the hashes of rows loaded by id.
-fn attach_hashes(conn: &Connection, row: &mut FileRow, id: i64) -> Result<()> {
+/// A capture from `captures` columns `kind, time, subsec, utc_offset, make,
+/// model, serial` starting at column `at`.
+fn capture_at(r: &rusqlite::Row<'_>, at: usize) -> rusqlite::Result<Capture> {
+    let kind: String = r.get(at)?;
+    let kind = CaptureKind::parse(&kind).ok_or_else(|| {
+        rusqlite::Error::FromSqlConversionFailure(
+            at,
+            rusqlite::types::Type::Text,
+            format!("unknown capture kind {kind:?}").into(),
+        )
+    })?;
+    Ok(Capture {
+        kind,
+        time: r.get(at + 1)?,
+        subsec: r.get(at + 2)?,
+        offset: r.get(at + 3)?,
+        make: r.get(at + 4)?,
+        model: r.get(at + 5)?,
+        serial: r.get(at + 6)?,
+    })
+}
+
+const CAPTURE_COLUMNS: &str = "kind, time, subsec, utc_offset, make, model, serial";
+
+/// Fill in the hashes and the capture of rows loaded by id.
+fn attach_details(conn: &Connection, row: &mut FileRow, id: i64) -> Result<()> {
     let mut hstmt =
         conn.prepare_cached("SELECT algo, value FROM hashes WHERE file_id = ?1 ORDER BY algo")?;
     let hashes = hstmt
@@ -357,6 +387,12 @@ fn attach_hashes(conn: &Connection, row: &mut FileRow, id: i64) -> Result<()> {
             String::from_utf8(value).map_err(|_| anyhow!("non-text digest for {algo} in index"))?;
         row.hashes.push((algo, value));
     }
+    row.capture = conn
+        .prepare_cached(&format!(
+            "SELECT {CAPTURE_COLUMNS} FROM captures WHERE file_id = ?1"
+        ))?
+        .query_row([id], |r| capture_at(r, 0))
+        .optional()?;
     Ok(())
 }
 
@@ -369,14 +405,15 @@ fn load_rows(conn: &Connection, filter: &str, args: impl rusqlite::Params) -> Re
         .collect::<rusqlite::Result<Vec<_>>>()?;
     let mut out = Vec::with_capacity(rows.len());
     for (id, mut row) in rows {
-        attach_hashes(conn, &mut row, id)?;
+        attach_details(conn, &mut row, id)?;
         out.push(row);
     }
     Ok(out)
 }
 
-/// Insert or update one file row and replace its hashes. Old digests are
-/// dropped, so a file whose content changed never stays in an old group.
+/// Insert or update one file row and replace its hashes and capture. Old
+/// digests are dropped, so a file whose content changed never stays in an
+/// old group.
 fn upsert_file(conn: &Connection, source_id: i64, seen_scan: i64, row: &FileRow) -> Result<()> {
     let size = i64::try_from(row.size).context("file size exceeds the index range")?;
     let file_id: i64 = conn
@@ -415,6 +452,23 @@ fn upsert_file(conn: &Connection, source_id: i64, seen_scan: i64, row: &FileRow)
     )?;
     for (algo, value) in &row.hashes {
         ins.execute(params![file_id, algo, value.as_bytes()])?;
+    }
+    conn.prepare_cached("DELETE FROM captures WHERE file_id = ?1")?
+        .execute([file_id])?;
+    if let Some(c) = &row.capture {
+        conn.prepare_cached(&format!(
+            "INSERT INTO captures (file_id, {CAPTURE_COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)"
+        ))?
+        .execute(params![
+            file_id,
+            c.kind.as_str(),
+            c.time,
+            c.subsec,
+            c.offset,
+            c.make,
+            c.model,
+            c.serial
+        ])?;
     }
     Ok(())
 }

@@ -16,6 +16,7 @@ use tracing::{debug, info};
 
 use crate::config::{ArchiveConfig, Config};
 use crate::db::FileRow;
+use crate::media::Capture;
 
 pub mod archive;
 pub mod hash;
@@ -86,6 +87,9 @@ pub struct Entry {
     /// Extra metadata as a JSON object (an archive member's Takeout
     /// sidecar, see [`archive`]).
     pub meta: Option<String>,
+    /// Capture time and camera of a photo or video (EXIF, QuickTime), when
+    /// the source read the file's bytes during the scan ([`crate::media`]).
+    pub capture: Option<Capture>,
 }
 
 impl Entry {
@@ -101,6 +105,7 @@ impl Entry {
             provenance: Provenance::Live,
             dev_inode: None,
             meta: None,
+            capture: None,
         }
     }
 
@@ -129,6 +134,7 @@ impl Entry {
             object_id: self.id.clone(),
             provenance: Some(self.provenance.to_string()),
             meta: self.meta.clone(),
+            capture: self.capture.clone(),
             hashes: self
                 .hashes
                 .iter()

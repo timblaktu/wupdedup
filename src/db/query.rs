@@ -1,10 +1,13 @@
 //! Read queries over one source.
 
 use anyhow::Result;
-use rusqlite::params;
+use rusqlite::{OptionalExtension, params};
 use std::collections::HashMap;
 
-use super::{Bucket, DB, FILE_COLUMNS, FileRow, attach_hashes, file_row_at, load_rows, lock};
+use super::{
+    Bucket, DB, FILE_COLUMNS, FileRow, attach_details, capture_at, file_row_at, load_rows, lock,
+};
+use crate::media::Capture;
 
 /// Digest algorithms in order of preference for grouping within one source.
 /// Each file is grouped by the first of these it has (any other algorithm
@@ -171,7 +174,7 @@ impl DB {
                 .collect::<rusqlite::Result<Vec<_>>>()?;
             let mut files = Vec::with_capacity(rows.len());
             for (source, (id, mut row)) in rows {
-                attach_hashes(&conn, &mut row, id)?;
+                attach_details(&conn, &mut row, id)?;
                 files.push(SourcedRow { source, row });
             }
             groups.push(CrossSourceGroup {
@@ -181,5 +184,69 @@ impl DB {
             });
         }
         Ok(groups)
+    }
+}
+
+/// A file with capture metadata, without its other columns: the input of
+/// same-moment grouping ([`crate::similarity`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CapturedFile {
+    pub file_id: i64,
+    pub source: String,
+    pub capture: Capture,
+    /// BLAKE3 digest (content identity); None for rows without one.
+    pub blake3: Option<String>,
+}
+
+impl DB {
+    /// Files whose capture `time` (to the second) is shared by at least one
+    /// other file, in any source; sorted by time, source, path. Everything
+    /// else cannot be part of a same-moment group, so it is not loaded.
+    pub fn shared_time_captures(&self) -> Result<Vec<CapturedFile>> {
+        let conn = lock(&self.conn)?;
+        // Column order as in CAPTURE_COLUMNS, for capture_at.
+        let mut stmt = conn.prepare_cached(
+            "SELECT f.id, s.name, \
+               c.kind, c.time, c.subsec, c.utc_offset, c.make, c.model, c.serial, h.value \
+             FROM captures c JOIN files f ON f.id = c.file_id \
+             JOIN sources s ON s.id = f.source_id \
+             LEFT JOIN hashes h ON h.file_id = f.id AND h.algo = 'blake3' \
+             WHERE c.time IN (SELECT time FROM captures GROUP BY time HAVING count(*) > 1) \
+             ORDER BY c.time, s.name, f.path",
+        )?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok(CapturedFile {
+                    file_id: r.get(0)?,
+                    source: r.get(1)?,
+                    capture: capture_at(r, 2)?,
+                    blake3: r
+                        .get::<_, Option<Vec<u8>>>(9)?
+                        .map(|v| String::from_utf8_lossy(&v).into_owned()),
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    /// The rows with the given ids (with hashes and capture) and their
+    /// source names, in the order of `ids`. Unknown ids are skipped.
+    pub fn rows_by_id(&self, ids: &[i64]) -> Result<Vec<SourcedRow>> {
+        let conn = lock(&self.conn)?;
+        let mut stmt = conn.prepare_cached(&format!(
+            "SELECT s.name, {FILE_COLUMNS} FROM files f \
+             JOIN sources s ON s.id = f.source_id WHERE f.id = ?1"
+        ))?;
+        let mut out = Vec::with_capacity(ids.len());
+        for &id in ids {
+            let found = stmt
+                .query_row([id], |r| Ok((r.get::<_, String>(0)?, file_row_at(r, 1)?)))
+                .optional()?;
+            if let Some((source, (id, mut row))) = found {
+                attach_details(&conn, &mut row, id)?;
+                out.push(SourcedRow { source, row });
+            }
+        }
+        Ok(out)
     }
 }
