@@ -23,9 +23,7 @@ mod writer;
 #[cfg(test)]
 mod tests;
 
-#[allow(unused_imports)] // used by the library API and tests, not by main.rs
 pub use query::DuplicateGroup;
-#[allow(unused_imports)] // used by the library API and tests, not by main.rs
 pub use writer::{ScanSummary, ScanWriter};
 
 /// `PRAGMA application_id` of a wupdedup index: ASCII "wupd".
@@ -165,7 +163,6 @@ impl DB {
     }
 
     /// A private in-memory index (tests and benchmarks).
-    #[allow(dead_code)] // library API; unused by main.rs
     pub fn open_in_memory() -> Result<Self> {
         Self::setup(Connection::open_in_memory()?, ":memory:", Mode::ReadWrite)
     }
@@ -404,7 +401,6 @@ impl Bucket {
     /// Write one row in its own transaction, outside any scan. The row counts
     /// as seen by the source's last complete scan, so the next complete scan
     /// covering it removes it unless it sees the file again.
-    #[allow(dead_code)] // library API (tests, future sources); main.rs scans via begin_scan
     pub fn put(&self, row: &FileRow) -> Result<()> {
         let source_id = self.require_source()?;
         let mut conn = lock(&self.conn)?;
@@ -420,13 +416,11 @@ impl Bucket {
     }
 
     /// The row stored under `key` (a path as text).
-    #[allow(dead_code)] // library API; unused by main.rs
     pub fn get(&self, key: &str) -> Result<Option<FileRow>> {
         self.get_path(key.as_bytes())
     }
 
     /// The row stored under the raw path bytes `path`.
-    #[allow(dead_code)] // library API; unused by main.rs
     pub fn get_path(&self, path: &[u8]) -> Result<Option<FileRow>> {
         let conn = lock(&self.conn)?;
         Ok(load_rows(
@@ -437,7 +431,6 @@ impl Bucket {
         .pop())
     }
 
-    #[allow(dead_code)] // library API; unused by main.rs
     pub fn delete(&self, key: &str) -> Result<()> {
         let conn = lock(&self.conn)?;
         conn.execute(
@@ -456,7 +449,6 @@ impl Bucket {
     }
 
     /// All rows of this bucket, sorted by path.
-    #[allow(dead_code)] // library API; unused by main.rs
     pub fn all(&self) -> Result<Vec<FileRow>> {
         let conn = lock(&self.conn)?;
         load_rows(&conn, "f.source_id = ?1", [self.source_id])

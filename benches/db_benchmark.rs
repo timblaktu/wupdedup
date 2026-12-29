@@ -96,6 +96,9 @@ fn bench_db_queries(c: &mut Criterion) {
                 b.iter(|| black_box(bucket.duplicate_groups().unwrap().len()));
             },
         );
+        group.bench_with_input(BenchmarkId::new("find_by_hash", count), count, |b, _| {
+            b.iter(|| black_box(bucket.find_by_hash("h5").unwrap().len()));
+        });
     }
 
     group.finish();

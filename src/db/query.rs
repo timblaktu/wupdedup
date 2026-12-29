@@ -59,7 +59,6 @@ impl Bucket {
     }
 
     /// Duplicate groups keyed by digest, with the paths (as text) of each.
-    #[allow(dead_code)] // library API; main.rs uses duplicate_groups
     pub fn find_duplicates(&self) -> Result<HashMap<String, Vec<String>>> {
         let mut out: HashMap<String, Vec<String>> = HashMap::new();
         for group in self.duplicate_groups()? {
@@ -71,7 +70,6 @@ impl Bucket {
     }
 
     /// Rows of this bucket with `hash` under any algorithm.
-    #[allow(dead_code)] // library API; unused by main.rs
     pub fn find_by_hash(&self, hash: &str) -> Result<Vec<FileRow>> {
         let conn = lock(&self.conn)?;
         load_rows(
@@ -83,7 +81,6 @@ impl Bucket {
     }
 
     /// Rows of this bucket with exactly `size` bytes.
-    #[allow(dead_code)] // library API; unused by main.rs
     pub fn find_by_size(&self, size: u64) -> Result<Vec<FileRow>> {
         let conn = lock(&self.conn)?;
         load_rows(

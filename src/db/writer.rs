@@ -58,7 +58,6 @@ impl ScanWriter {
         })
     }
 
-    #[allow(dead_code)] // library API; unused by main.rs
     pub fn scan_id(&self) -> i64 {
         self.scan_id
     }

@@ -37,40 +37,6 @@ pub fn get_type(path: &Path) -> Result<String> {
     }
 }
 
-#[allow(dead_code)]
-pub fn is_image(mime_type: &str) -> bool {
-    mime_type.starts_with("image/")
-}
-
-#[allow(dead_code)]
-pub fn is_video(mime_type: &str) -> bool {
-    mime_type.starts_with("video/")
-}
-
-#[allow(dead_code)]
-pub fn is_audio(mime_type: &str) -> bool {
-    mime_type.starts_with("audio/")
-}
-
-#[allow(dead_code)]
-pub fn is_text(mime_type: &str) -> bool {
-    mime_type.starts_with("text/")
-}
-
-#[allow(dead_code)]
-pub fn is_document(mime_type: &str) -> bool {
-    matches!(
-        mime_type,
-        "application/pdf"
-            | "application/msword"
-            | "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
-            | "application/vnd.ms-excel"
-            | "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
-            | "application/vnd.ms-powerpoint"
-            | "application/vnd.openxmlformats-officedocument.presentationml.presentation"
-    )
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -117,52 +83,5 @@ mod tests {
         let jpg_header = vec![0xFF, 0xD8, 0xFF, 0xE0];
         fs::write(&jpg_path, jpg_header).unwrap();
         assert_eq!(get_type(&jpg_path).unwrap(), "image/jpeg");
-    }
-
-    #[test]
-    fn test_is_image() {
-        assert!(is_image("image/png"));
-        assert!(is_image("image/jpeg"));
-        assert!(is_image("image/gif"));
-        assert!(!is_image("text/plain"));
-        assert!(!is_image("application/pdf"));
-    }
-
-    #[test]
-    fn test_is_video() {
-        assert!(is_video("video/mp4"));
-        assert!(is_video("video/mpeg"));
-        assert!(is_video("video/webm"));
-        assert!(!is_video("image/png"));
-        assert!(!is_video("audio/mp3"));
-    }
-
-    #[test]
-    fn test_is_audio() {
-        assert!(is_audio("audio/mp3"));
-        assert!(is_audio("audio/wav"));
-        assert!(is_audio("audio/ogg"));
-        assert!(!is_audio("video/mp4"));
-        assert!(!is_audio("text/plain"));
-    }
-
-    #[test]
-    fn test_is_text() {
-        assert!(is_text("text/plain"));
-        assert!(is_text("text/html"));
-        assert!(is_text("text/css"));
-        assert!(!is_text("image/png"));
-        assert!(!is_text("application/pdf"));
-    }
-
-    #[test]
-    fn test_is_document() {
-        assert!(is_document("application/pdf"));
-        assert!(is_document("application/msword"));
-        assert!(is_document(
-            "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
-        ));
-        assert!(!is_document("text/plain"));
-        assert!(!is_document("image/png"));
     }
 }

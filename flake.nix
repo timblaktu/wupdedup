@@ -201,9 +201,6 @@
           CARGO_PROFILE_DEV_DEBUG = "1"; # Include debug symbols
           CARGO_INCREMENTAL = "1"; # Enable incremental compilation
 
-          # Test configuration
-          RUST_TEST_THREADS = "1"; # Avoid parallel test conflicts if needed
-
           # Benchmarking configuration
           CRITERION_HOME = "./.criterion"; # Store benchmark results locally
 

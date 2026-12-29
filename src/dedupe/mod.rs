@@ -403,7 +403,8 @@ enum DedupeAction {
     Moved,
     Symlinked,
     Archived,
-    #[allow(dead_code)] // Reserved for future use - skipping files based on criteria
+    // Only constructed where symlinks are unsupported (non-Unix).
+    #[cfg_attr(unix, allow(dead_code))]
     Skipped,
 }
 

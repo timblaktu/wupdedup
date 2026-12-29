@@ -429,10 +429,10 @@ fn test_indexed_operations() {
     assert_eq!(duplicates["hash123"].len(), 2);
 }
 
+/// Index lookups over 1000 rows return the right rows. Timing lives in
+/// benches/db_benchmark.rs, not here.
 #[test]
-fn test_index_performance() {
-    use std::time::Instant;
-
+fn test_index_queries_on_1000_rows() {
     let db = mem();
     let bucket = db.bucket("perf_bucket").unwrap();
     let mut w = bucket.begin_scan(None).unwrap();
@@ -446,13 +446,9 @@ fn test_index_performance() {
     }
     w.finish().unwrap();
 
-    let start = Instant::now();
     let results = bucket.find_by_hash("hash_50").unwrap();
     assert_eq!(results.len(), 10);
-    assert!(start.elapsed().as_millis() < 100);
 
-    let start = Instant::now();
     let duplicates = bucket.find_duplicates().unwrap();
     assert_eq!(duplicates.len(), 100);
-    assert!(start.elapsed().as_millis() < 1000);
 }

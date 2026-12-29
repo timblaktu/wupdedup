@@ -1,5 +1,5 @@
 use anyhow::Result;
-use config::{Config as ConfigBuilder, Environment, File};
+use config::{Config as ConfigBuilder, Environment, File, Map};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use tracing::debug;
@@ -16,14 +16,6 @@ pub struct Config {
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
 pub struct ProfileConfig {
     pub enabled: bool,
-    pub mode: Option<String>,
-}
-
-impl ProfileConfig {
-    #[allow(dead_code)]
-    pub fn specified(&self) -> bool {
-        self.enabled
-    }
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -83,35 +75,51 @@ impl SmugMugConfig {
     }
 }
 
+/// Index file used when neither the CLI, the environment nor a config
+/// file names one.
+pub const DEFAULT_DB_FILE: &str = "wupdedup.db";
+
+/// Prefix of environment variables read by [`Config::load`].
+pub const ENV_PREFIX: &str = "WUPDEDUP";
+
 impl Config {
+    /// Load the configuration, lowest precedence first: built-in defaults,
+    /// `config.{toml,yaml,json,...}`, `config.local.*` (both optional, in
+    /// the current directory), then `WUPDEDUP_*` environment variables
+    /// (after loading `.env` from the current directory, if present). CLI
+    /// options are applied on top by the caller.
+    ///
+    /// Environment keys use `_` after the prefix and `__` between nesting
+    /// levels: `WUPDEDUP_DB_FILE` -> `db_file`,
+    /// `WUPDEDUP_LOCAL__ROOT_PATH` -> `local.root_path`,
+    /// `WUPDEDUP_SMUGMUG__API_KEY` -> `smugmug.api_key`.
     pub fn load() -> Result<Self> {
-        debug!("Loading configuration");
-
-        // Start with default configuration
-        let mut builder = ConfigBuilder::builder()
-            .set_default("log_level", "info")?
-            .set_default("db_file", "wupdedup.bolt.db")?
-            .set_default("profile.enabled", false)?;
-
-        // Load from .env file if it exists
         if Path::new(".env").exists() {
             dotenvy::dotenv().ok();
         }
+        Self::load_from(Path::new("."), None)
+    }
 
-        // Load from config files (optional)
-        builder = builder
-            .add_source(File::with_name("config").required(false))
-            .add_source(File::with_name("config.local").required(false));
+    /// [`Config::load`] without the `.env` step, reading config files from
+    /// `dir`. `env` replaces the process environment when given (for tests).
+    pub fn load_from(dir: &Path, env: Option<Map<String, String>>) -> Result<Self> {
+        debug!("Loading configuration from {}", dir.display());
 
-        // Override with environment variables
-        builder = builder.add_source(
-            Environment::with_prefix("WUPDEDUP")
-                .separator("_")
-                .try_parsing(true),
-        );
+        let builder = ConfigBuilder::builder()
+            .set_default("log_level", "info")?
+            .set_default("db_file", DEFAULT_DB_FILE)?
+            .set_default("profile.enabled", false)?
+            .add_source(File::from(dir.join("config")).required(false))
+            .add_source(File::from(dir.join("config.local")).required(false))
+            .add_source(
+                Environment::with_prefix(ENV_PREFIX)
+                    .prefix_separator("_")
+                    .separator("__")
+                    .try_parsing(true)
+                    .source(env),
+            );
 
-        let config = builder.build()?;
-        let settings: Config = config.try_deserialize()?;
+        let settings: Config = builder.build()?.try_deserialize()?;
 
         debug!("Configuration loaded: {:?}", settings);
         Ok(settings)
@@ -122,7 +130,7 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             log_level: "info".to_string(),
-            db_file: "wupdedup.bolt.db".to_string(),
+            db_file: DEFAULT_DB_FILE.to_string(),
             profile: ProfileConfig::default(),
             local: None,
             smugmug: None,
@@ -133,14 +141,13 @@ impl Default for Config {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::env;
     use tempfile::TempDir;
 
     #[test]
     fn test_default_config() {
         let config = Config::default();
         assert_eq!(config.log_level, "info");
-        assert_eq!(config.db_file, "wupdedup.bolt.db");
+        assert_eq!(config.db_file, DEFAULT_DB_FILE);
         assert!(!config.profile.enabled);
         assert!(config.local.is_none());
         assert!(config.smugmug.is_none());
@@ -150,7 +157,6 @@ mod tests {
     fn test_profile_config_default() {
         let profile = ProfileConfig::default();
         assert!(!profile.enabled);
-        assert!(profile.mode.is_none());
     }
 
     #[test]
@@ -210,32 +216,81 @@ mod tests {
         assert!(invalid_config2.valid().is_err());
     }
 
+    fn env(pairs: &[(&str, &str)]) -> Option<Map<String, String>> {
+        Some(
+            pairs
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect(),
+        )
+    }
+
     #[test]
-    fn test_config_with_env_override() {
-        // Save current env values
-        let saved_log_level = env::var("WUPDEDUP_LOG_LEVEL").ok();
-        let saved_db_file = env::var("WUPDEDUP_DB_FILE").ok();
+    fn test_load_defaults_without_files_or_env() {
+        let dir = TempDir::new().unwrap();
+        let config = Config::load_from(dir.path(), env(&[])).unwrap();
+        assert_eq!(config.log_level, "info");
+        assert_eq!(config.db_file, DEFAULT_DB_FILE);
+        assert!(!config.profile.enabled);
+        assert!(config.local.is_none());
+        assert!(config.smugmug.is_none());
+    }
 
-        // Set test env values.
-        // SAFETY (edition 2024 made set_var/remove_var unsafe): no other test in
-        // this crate mutates the process environment, and the dev shell runs
-        // tests single-threaded (RUST_TEST_THREADS=1); nextest isolates each
-        // test in its own process.
-        unsafe { env::set_var("WUPDEDUP_LOG_LEVEL", "debug") };
-        unsafe { env::set_var("WUPDEDUP_DB_FILE", "test.db") };
+    #[test]
+    fn test_load_config_file_and_local_override() {
+        let dir = TempDir::new().unwrap();
+        std::fs::write(
+            dir.path().join("config.toml"),
+            "log_level = \"debug\"\ndb_file = \"from-file.db\"\n\n[profile]\nenabled = true\n\n[local]\nroot_path = \"/data\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("config.local.toml"),
+            "db_file = \"from-local.db\"\n",
+        )
+        .unwrap();
 
-        // Load config (this would normally work in a real environment)
-        // Note: In tests, the config loading might not pick up env vars properly
-        // due to how the config crate initializes
+        let config = Config::load_from(dir.path(), env(&[])).unwrap();
+        assert_eq!(config.log_level, "debug");
+        assert_eq!(config.db_file, "from-local.db");
+        assert!(config.profile.enabled);
+        assert_eq!(config.local.unwrap().root_path, PathBuf::from("/data"));
+    }
 
-        // Restore env values
-        match saved_log_level {
-            Some(val) => unsafe { env::set_var("WUPDEDUP_LOG_LEVEL", val) },
-            None => unsafe { env::remove_var("WUPDEDUP_LOG_LEVEL") },
-        }
-        match saved_db_file {
-            Some(val) => unsafe { env::set_var("WUPDEDUP_DB_FILE", val) },
-            None => unsafe { env::remove_var("WUPDEDUP_DB_FILE") },
-        }
+    #[test]
+    fn test_load_env_overrides_files_and_reaches_nested_keys() {
+        let dir = TempDir::new().unwrap();
+        std::fs::write(
+            dir.path().join("config.toml"),
+            "db_file = \"from-file.db\"\n",
+        )
+        .unwrap();
+
+        let config = Config::load_from(
+            dir.path(),
+            env(&[
+                ("WUPDEDUP_LOG_LEVEL", "warn"),
+                ("WUPDEDUP_DB_FILE", "from-env.db"),
+                ("WUPDEDUP_PROFILE__ENABLED", "true"),
+                ("WUPDEDUP_LOCAL__ROOT_PATH", "/photos"),
+                ("WUPDEDUP_SMUGMUG__API_KEY", "key"),
+                ("WUPDEDUP_SMUGMUG__API_SECRET", "secret"),
+                ("WUPDEDUP_SMUGMUG__ACCESS_TOKEN", "token"),
+                ("WUPDEDUP_SMUGMUG__ACCESS_TOKEN_SECRET", "token-secret"),
+                ("OTHER_DB_FILE", "ignored.db"),
+            ]),
+        )
+        .unwrap();
+
+        assert_eq!(config.log_level, "warn");
+        assert_eq!(config.db_file, "from-env.db");
+        assert!(config.profile.enabled);
+        assert_eq!(config.local.unwrap().root_path, PathBuf::from("/photos"));
+        let smugmug = config.smugmug.unwrap();
+        assert_eq!(smugmug.api_key, "key");
+        assert_eq!(smugmug.api_secret, "secret");
+        assert_eq!(smugmug.access_token, "token");
+        assert_eq!(smugmug.access_token_secret, "token-secret");
+        assert!(!smugmug.mock_mode);
     }
 }

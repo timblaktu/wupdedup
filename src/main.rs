@@ -1,16 +1,9 @@
-mod config;
-mod content;
-mod db;
-mod dedupe;
-mod logging;
-mod profiler;
-mod storage;
-
 use anyhow::Result;
 use clap::{Parser, Subcommand, ValueEnum};
 use std::path::PathBuf;
-use storage::local::FileInfo;
 use tracing::{debug, error, info, warn};
+use wupdedup::storage::local::FileInfo;
+use wupdedup::{config, db, dedupe, logging, profiler, storage};
 
 #[derive(Parser, Debug)]
 #[command(name = "wupdedup")]
@@ -18,13 +11,19 @@ use tracing::{debug, error, info, warn};
 #[command(version = "0.1.0")]
 #[command(about = "A modular multicloud storage management and deduplication tool", long_about = None)]
 struct Cli {
-    #[arg(short, long, env = "WUPDEDUP_LOG_LEVEL", default_value = "info")]
-    log_level: String,
+    /// Log level: trace, debug, info, warn, error [default: info; config
+    /// key log_level, env WUPDEDUP_LOG_LEVEL]
+    #[arg(short, long)]
+    log_level: Option<String>,
 
-    #[arg(short, long, env = "WUPDEDUP_DB_FILE", default_value = "wupdedup.db")]
-    db_file: String,
+    /// Index (SQLite) file [default: wupdedup.db; config key db_file, env
+    /// WUPDEDUP_DB_FILE]
+    #[arg(short, long)]
+    db_file: Option<String>,
 
-    #[arg(long, env = "WUPDEDUP_PROFILE")]
+    /// Log the total run time [config key profile.enabled, env
+    /// WUPDEDUP_PROFILE__ENABLED]
+    #[arg(long)]
     profile: bool,
 
     #[command(subcommand)]
@@ -86,20 +85,23 @@ enum Strategy {
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    // Parse CLI arguments
     let cli = Cli::parse();
 
-    // Initialize logging
-    logging::init(&cli.log_level)?;
-    debug!("Starting wupdedup");
-
-    // Load configuration
+    // Precedence: CLI > environment (incl. .env) > config files > defaults.
+    // CLI options override only when given.
     let mut config = config::Config::load()?;
+    if let Some(log_level) = cli.log_level {
+        config.log_level = log_level;
+    }
+    if let Some(db_file) = cli.db_file {
+        config.db_file = db_file;
+    }
+    if cli.profile {
+        config.profile.enabled = true;
+    }
 
-    // Override config with CLI arguments
-    config.log_level = cli.log_level;
-    config.db_file = cli.db_file;
-    config.profile.enabled = cli.profile;
+    logging::init(&config.log_level)?;
+    debug!("Starting wupdedup");
 
     // Handle CLI commands
     if let Some(command) = cli.command {

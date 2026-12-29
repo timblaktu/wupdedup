@@ -2,11 +2,24 @@ use anyhow::Result;
 use assert_cmd::Command;
 use predicates::prelude::*;
 use std::fs;
+use std::path::Path;
 use tempfile::TempDir;
+
+/// The binary under test, isolated from the developer's environment: no
+/// inherited env vars (`WUPDEDUP_*`, `RUST_LOG`, ...) and a working
+/// directory inside the test's temp dir, so no `config.toml`,
+/// `config.local.toml` or `.env` from the repo is loaded and nothing is
+/// written into the repo.
+fn wupdedup(cwd: &Path) -> Result<Command> {
+    let mut cmd = Command::cargo_bin("wupdedup")?;
+    cmd.env_clear().current_dir(cwd);
+    Ok(cmd)
+}
 
 #[test]
 fn test_cli_help() -> Result<()> {
-    let mut cmd = Command::cargo_bin("wupdedup")?;
+    let temp_dir = TempDir::new()?;
+    let mut cmd = wupdedup(temp_dir.path())?;
     cmd.arg("--help")
         .assert()
         .success()
@@ -23,7 +36,8 @@ fn test_cli_help() -> Result<()> {
 
 #[test]
 fn test_cli_version() -> Result<()> {
-    let mut cmd = Command::cargo_bin("wupdedup")?;
+    let temp_dir = TempDir::new()?;
+    let mut cmd = wupdedup(temp_dir.path())?;
     cmd.arg("--version")
         .assert()
         .success()
@@ -45,7 +59,7 @@ fn test_scan_command() -> Result<()> {
     // Create a test database
     let db_file = temp_dir.path().join("test.db");
 
-    let mut cmd = Command::cargo_bin("wupdedup")?;
+    let mut cmd = wupdedup(temp_dir.path())?;
     cmd.arg("--db-file")
         .arg(db_file.to_str().unwrap())
         .arg("scan")
@@ -64,7 +78,7 @@ fn test_scan_empty_directory() -> Result<()> {
     // Create a test database
     let db_file = temp_dir.path().join("test.db");
 
-    let mut cmd = Command::cargo_bin("wupdedup")?;
+    let mut cmd = wupdedup(temp_dir.path())?;
     cmd.arg("--db-file")
         .arg(db_file.to_str().unwrap())
         .arg("scan")
@@ -91,7 +105,7 @@ fn test_dedupe_command() -> Result<()> {
     let db_file = temp_dir.path().join("test.db");
 
     // First scan the files
-    let mut scan_cmd = Command::cargo_bin("wupdedup")?;
+    let mut scan_cmd = wupdedup(temp_dir.path())?;
     scan_cmd
         .arg("--db-file")
         .arg(db_file.to_str().unwrap())
@@ -102,7 +116,7 @@ fn test_dedupe_command() -> Result<()> {
         .success();
 
     // Then run dedupe
-    let mut dedupe_cmd = Command::cargo_bin("wupdedup")?;
+    let mut dedupe_cmd = wupdedup(temp_dir.path())?;
     dedupe_cmd
         .arg("--db-file")
         .arg(db_file.to_str().unwrap())
@@ -130,7 +144,7 @@ fn test_stats_command() -> Result<()> {
     let db_file = temp_dir.path().join("test.db");
 
     // First scan the files
-    let mut scan_cmd = Command::cargo_bin("wupdedup")?;
+    let mut scan_cmd = wupdedup(temp_dir.path())?;
     scan_cmd
         .arg("--db-file")
         .arg(db_file.to_str().unwrap())
@@ -141,7 +155,7 @@ fn test_stats_command() -> Result<()> {
         .success();
 
     // Then check stats
-    let mut stats_cmd = Command::cargo_bin("wupdedup")?;
+    let mut stats_cmd = wupdedup(temp_dir.path())?;
     stats_cmd
         .arg("--db-file")
         .arg(db_file.to_str().unwrap())
@@ -167,7 +181,7 @@ fn test_scan_with_subdirectories() -> Result<()> {
     // Create a test database
     let db_file = temp_dir.path().join("test.db");
 
-    let mut cmd = Command::cargo_bin("wupdedup")?;
+    let mut cmd = wupdedup(temp_dir.path())?;
     cmd.arg("--db-file")
         .arg(db_file.to_str().unwrap())
         .arg("scan")
@@ -191,7 +205,7 @@ fn test_multiple_scans_are_idempotent() -> Result<()> {
     let db_file = temp_dir.path().join("test.db");
 
     // First scan
-    let mut scan1 = Command::cargo_bin("wupdedup")?;
+    let mut scan1 = wupdedup(temp_dir.path())?;
     scan1
         .arg("--db-file")
         .arg(db_file.to_str().unwrap())
@@ -202,7 +216,7 @@ fn test_multiple_scans_are_idempotent() -> Result<()> {
         .success();
 
     // Second scan (should update, not duplicate)
-    let mut scan2 = Command::cargo_bin("wupdedup")?;
+    let mut scan2 = wupdedup(temp_dir.path())?;
     scan2
         .arg("--db-file")
         .arg(db_file.to_str().unwrap())
@@ -213,7 +227,7 @@ fn test_multiple_scans_are_idempotent() -> Result<()> {
         .success();
 
     // Check stats - should still be 2 files
-    let mut stats = Command::cargo_bin("wupdedup")?;
+    let mut stats = wupdedup(temp_dir.path())?;
     stats
         .arg("--db-file")
         .arg(db_file.to_str().unwrap())
@@ -232,7 +246,7 @@ fn test_log_level_argument() -> Result<()> {
     // Create a test database
     let db_file = temp_dir.path().join("test.db");
 
-    let mut cmd = Command::cargo_bin("wupdedup")?;
+    let mut cmd = wupdedup(temp_dir.path())?;
     cmd.arg("--db-file")
         .arg(db_file.to_str().unwrap())
         .arg("--log-level")
@@ -248,7 +262,8 @@ fn test_log_level_argument() -> Result<()> {
 
 #[test]
 fn test_invalid_directory_error() -> Result<()> {
-    let mut cmd = Command::cargo_bin("wupdedup")?;
+    let temp_dir = TempDir::new()?;
+    let mut cmd = wupdedup(temp_dir.path())?;
     cmd.arg("scan")
         .arg("--local")
         .arg("/nonexistent/directory/path")
@@ -274,7 +289,7 @@ fn test_dedupe_finds_identical_files() -> Result<()> {
     let db_file = temp_dir.path().join("test.db");
 
     // Scan
-    let mut scan = Command::cargo_bin("wupdedup")?;
+    let mut scan = wupdedup(temp_dir.path())?;
     scan.arg("--db-file")
         .arg(db_file.to_str().unwrap())
         .arg("scan")
@@ -284,7 +299,7 @@ fn test_dedupe_finds_identical_files() -> Result<()> {
         .success();
 
     // Check dedupe finds all three
-    let mut dedupe = Command::cargo_bin("wupdedup")?;
+    let mut dedupe = wupdedup(temp_dir.path())?;
     dedupe
         .arg("--db-file")
         .arg(db_file.to_str().unwrap())
@@ -319,7 +334,7 @@ fn test_dedupe_delete_strategy() -> Result<()> {
     let db_file = temp_dir.path().join("test.db");
 
     // Scan
-    let mut scan = Command::cargo_bin("wupdedup")?;
+    let mut scan = wupdedup(temp_dir.path())?;
     scan.arg("--db-file")
         .arg(db_file.to_str().unwrap())
         .arg("scan")
@@ -329,7 +344,7 @@ fn test_dedupe_delete_strategy() -> Result<()> {
         .success();
 
     // Dedupe with delete strategy (dry run first)
-    let mut dedupe_dry = Command::cargo_bin("wupdedup")?;
+    let mut dedupe_dry = wupdedup(temp_dir.path())?;
     dedupe_dry
         .arg("--db-file")
         .arg(db_file.to_str().unwrap())
@@ -348,7 +363,7 @@ fn test_dedupe_delete_strategy() -> Result<()> {
     assert!(file3.exists());
 
     // Dedupe with delete strategy (actual)
-    let mut dedupe = Command::cargo_bin("wupdedup")?;
+    let mut dedupe = wupdedup(temp_dir.path())?;
     dedupe
         .arg("--db-file")
         .arg(db_file.to_str().unwrap())
@@ -386,7 +401,7 @@ fn test_dedupe_move_strategy() -> Result<()> {
     let db_file = temp_dir.path().join("test.db");
 
     // Scan
-    let mut scan = Command::cargo_bin("wupdedup")?;
+    let mut scan = wupdedup(temp_dir.path())?;
     scan.arg("--db-file")
         .arg(db_file.to_str().unwrap())
         .arg("scan")
@@ -396,7 +411,7 @@ fn test_dedupe_move_strategy() -> Result<()> {
         .success();
 
     // Dedupe with move strategy
-    let mut dedupe = Command::cargo_bin("wupdedup")?;
+    let mut dedupe = wupdedup(temp_dir.path())?;
     dedupe
         .arg("--db-file")
         .arg(db_file.to_str().unwrap())
@@ -444,7 +459,7 @@ fn test_dedupe_archive_strategy() -> Result<()> {
     let db_file = temp_dir.path().join("test.db");
 
     // Scan
-    let mut scan = Command::cargo_bin("wupdedup")?;
+    let mut scan = wupdedup(temp_dir.path())?;
     scan.arg("--db-file")
         .arg(db_file.to_str().unwrap())
         .arg("scan")
@@ -454,7 +469,7 @@ fn test_dedupe_archive_strategy() -> Result<()> {
         .success();
 
     // Dedupe with archive strategy
-    let mut dedupe = Command::cargo_bin("wupdedup")?;
+    let mut dedupe = wupdedup(temp_dir.path())?;
     dedupe
         .arg("--db-file")
         .arg(db_file.to_str().unwrap())
@@ -501,7 +516,7 @@ fn test_dedupe_no_duplicates() -> Result<()> {
     let db_file = temp_dir.path().join("test.db");
 
     // Scan
-    let mut scan = Command::cargo_bin("wupdedup")?;
+    let mut scan = wupdedup(temp_dir.path())?;
     scan.arg("--db-file")
         .arg(db_file.to_str().unwrap())
         .arg("scan")
@@ -511,7 +526,7 @@ fn test_dedupe_no_duplicates() -> Result<()> {
         .success();
 
     // Check dedupe finds no duplicates
-    let mut dedupe = Command::cargo_bin("wupdedup")?;
+    let mut dedupe = wupdedup(temp_dir.path())?;
     dedupe
         .arg("--db-file")
         .arg(db_file.to_str().unwrap())
@@ -537,7 +552,7 @@ fn test_dedupe_strategy_without_yes_is_report_only() -> Result<()> {
 
     let db_file = temp_dir.path().join("test.db");
 
-    Command::cargo_bin("wupdedup")?
+    wupdedup(temp_dir.path())?
         .arg("--db-file")
         .arg(&db_file)
         .arg("scan")
@@ -547,7 +562,7 @@ fn test_dedupe_strategy_without_yes_is_report_only() -> Result<()> {
         .success();
 
     // A destructive strategy without --yes must only report.
-    Command::cargo_bin("wupdedup")?
+    wupdedup(temp_dir.path())?
         .arg("--db-file")
         .arg(&db_file)
         .arg("dedupe")
@@ -565,7 +580,8 @@ fn test_dedupe_strategy_without_yes_is_report_only() -> Result<()> {
 
 #[test]
 fn test_dedupe_auto_flag_is_gone() -> Result<()> {
-    Command::cargo_bin("wupdedup")?
+    let temp_dir = TempDir::new()?;
+    wupdedup(temp_dir.path())?
         .arg("dedupe")
         .arg("--strategy")
         .arg("delete")
@@ -596,7 +612,7 @@ fn test_dedupe_failed_action_exits_non_zero() -> Result<()> {
 
     let db_file = temp_dir.path().join("test.db");
 
-    Command::cargo_bin("wupdedup")?
+    wupdedup(temp_dir.path())?
         .arg("--db-file")
         .arg(&db_file)
         .arg("scan")
@@ -606,7 +622,7 @@ fn test_dedupe_failed_action_exits_non_zero() -> Result<()> {
         .success();
 
     fs::set_permissions(&locked, fs::Permissions::from_mode(0o555))?;
-    let assert = Command::cargo_bin("wupdedup")?
+    let assert = wupdedup(temp_dir.path())?
         .arg("--db-file")
         .arg(&db_file)
         .arg("dedupe")
@@ -635,8 +651,7 @@ fn test_same_tree_scanned_via_relative_and_absolute_root() -> Result<()> {
     let db_file = temp_dir.path().join("test.db");
 
     // Relative root, resolved against the working directory.
-    Command::cargo_bin("wupdedup")?
-        .current_dir(temp_dir.path())
+    wupdedup(temp_dir.path())?
         .arg("--db-file")
         .arg(&db_file)
         .arg("scan")
@@ -646,8 +661,7 @@ fn test_same_tree_scanned_via_relative_and_absolute_root() -> Result<()> {
         .success();
 
     // Absolute root for the same tree.
-    Command::cargo_bin("wupdedup")?
-        .current_dir(temp_dir.path())
+    wupdedup(temp_dir.path())?
         .arg("--db-file")
         .arg(&db_file)
         .arg("scan")
@@ -657,8 +671,7 @@ fn test_same_tree_scanned_via_relative_and_absolute_root() -> Result<()> {
         .success();
 
     // Both scans map to the same canonical keys: no file is its own duplicate.
-    Command::cargo_bin("wupdedup")?
-        .current_dir(temp_dir.path())
+    wupdedup(temp_dir.path())?
         .arg("--db-file")
         .arg(&db_file)
         .arg("dedupe")
@@ -676,7 +689,7 @@ fn test_same_tree_scanned_via_relative_and_absolute_root() -> Result<()> {
 }
 
 fn scan_dir(db_file: &std::path::Path, dir: &std::path::Path) -> Result<()> {
-    Command::cargo_bin("wupdedup")?
+    wupdedup(db_file.parent().unwrap())?
         .arg("--db-file")
         .arg(db_file)
         .arg("scan")
@@ -688,7 +701,7 @@ fn scan_dir(db_file: &std::path::Path, dir: &std::path::Path) -> Result<()> {
 }
 
 fn dedupe_delete_yes(db_file: &std::path::Path) -> Result<assert_cmd::assert::Assert> {
-    Ok(Command::cargo_bin("wupdedup")?
+    Ok(wupdedup(db_file.parent().unwrap())?
         .arg("--db-file")
         .arg(db_file)
         .arg("dedupe")
@@ -791,8 +804,7 @@ fn test_dedupe_symlink_strategy() -> Result<()> {
     let db_file = temp_dir.path().join("test.db");
 
     // Relative root: the link target must still be absolute.
-    Command::cargo_bin("wupdedup")?
-        .current_dir(temp_dir.path())
+    wupdedup(temp_dir.path())?
         .arg("--db-file")
         .arg(&db_file)
         .arg("scan")
@@ -801,8 +813,7 @@ fn test_dedupe_symlink_strategy() -> Result<()> {
         .assert()
         .success();
 
-    Command::cargo_bin("wupdedup")?
-        .current_dir(temp_dir.path())
+    wupdedup(temp_dir.path())?
         .arg("--db-file")
         .arg(&db_file)
         .arg("dedupe")
@@ -825,7 +836,7 @@ fn test_stats_and_dedupe_never_create_an_index() -> Result<()> {
     let temp_dir = TempDir::new()?;
     let db_file = temp_dir.path().join("missing.db");
     for cmd in ["stats", "dedupe"] {
-        Command::cargo_bin("wupdedup")?
+        wupdedup(temp_dir.path())?
             .arg("--db-file")
             .arg(&db_file)
             .arg(cmd)
@@ -851,7 +862,7 @@ fn test_old_index_format_says_delete_and_rescan() -> Result<()> {
         vec!["stats"],
         vec!["scan", "--local", test_dir.to_str().unwrap()],
     ] {
-        Command::cargo_bin("wupdedup")?
+        wupdedup(temp_dir.path())?
             .arg("--db-file")
             .arg(&db_file)
             .args(&args)
@@ -860,5 +871,97 @@ fn test_old_index_format_says_delete_and_rescan() -> Result<()> {
             .stderr(predicate::str::contains("Index format changed"))
             .stderr(predicate::str::contains("rescan"));
     }
+    Ok(())
+}
+
+/// db_file from config.toml is used when neither --db-file nor the
+/// environment set it (the old CLI default always won).
+#[test]
+fn test_config_file_db_file_is_used_without_cli_flag() -> Result<()> {
+    let temp_dir = TempDir::new()?;
+    let test_dir = temp_dir.path().join("test_files");
+    fs::create_dir_all(&test_dir)?;
+    fs::write(test_dir.join("a.txt"), "a")?;
+    fs::write(
+        temp_dir.path().join("config.toml"),
+        "db_file = \"from-config.db\"\n",
+    )?;
+
+    wupdedup(temp_dir.path())?
+        .arg("scan")
+        .arg("--local")
+        .arg(&test_dir)
+        .assert()
+        .success();
+
+    assert!(temp_dir.path().join("from-config.db").exists());
+    assert!(!temp_dir.path().join("wupdedup.db").exists());
+    Ok(())
+}
+
+/// Precedence: --db-file > WUPDEDUP_DB_FILE > config.toml.
+#[test]
+fn test_cli_flag_beats_env_beats_config_file() -> Result<()> {
+    let temp_dir = TempDir::new()?;
+    let test_dir = temp_dir.path().join("test_files");
+    fs::create_dir_all(&test_dir)?;
+    fs::write(test_dir.join("a.txt"), "a")?;
+    fs::write(
+        temp_dir.path().join("config.toml"),
+        "db_file = \"from-config.db\"\n",
+    )?;
+
+    wupdedup(temp_dir.path())?
+        .env("WUPDEDUP_DB_FILE", "from-env.db")
+        .arg("scan")
+        .arg("--local")
+        .arg(&test_dir)
+        .assert()
+        .success();
+    assert!(temp_dir.path().join("from-env.db").exists());
+    assert!(!temp_dir.path().join("from-config.db").exists());
+
+    wupdedup(temp_dir.path())?
+        .env("WUPDEDUP_DB_FILE", "from-env.db")
+        .arg("--db-file")
+        .arg("from-cli.db")
+        .arg("scan")
+        .arg("--local")
+        .arg(&test_dir)
+        .assert()
+        .success();
+    assert!(temp_dir.path().join("from-cli.db").exists());
+    assert!(!temp_dir.path().join("from-config.db").exists());
+    Ok(())
+}
+
+/// Nested keys are reachable from the environment with the `__`
+/// separator: WUPDEDUP_LOCAL__ROOT_PATH sets local.root_path.
+#[test]
+fn test_env_nested_key_sets_local_root() -> Result<()> {
+    let temp_dir = TempDir::new()?;
+    let test_dir = temp_dir.path().join("test_files");
+    fs::create_dir_all(&test_dir)?;
+    fs::write(test_dir.join("a.txt"), "a")?;
+    fs::write(test_dir.join("b.txt"), "b")?;
+    let db_file = temp_dir.path().join("test.db");
+
+    wupdedup(temp_dir.path())?
+        .env("WUPDEDUP_LOCAL__ROOT_PATH", &test_dir)
+        .arg("--db-file")
+        .arg(&db_file)
+        .arg("scan")
+        .assert()
+        .success();
+
+    wupdedup(temp_dir.path())?
+        .arg("--db-file")
+        .arg(&db_file)
+        .arg("--log-level")
+        .arg("info")
+        .arg("stats")
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("2 files indexed"));
     Ok(())
 }

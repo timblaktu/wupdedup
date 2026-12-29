@@ -1,298 +1,117 @@
-# wupdedup Architecture Documentation
+# wupdedup Architecture
 
-## System Overview
+This describes the code as it is. Planned work is listed under [Roadmap](#roadmap) at the end.
 
-wupdedup is a multicloud storage management and deduplication system designed to analyze and organize digital content scattered across various storage providers. The system employs a modular architecture using the Strategy Pattern to abstract storage providers and enable extensible support for new storage backends.
-
-## Core Design Principles
-
-1. **Modularity**: Each component has a single responsibility and clear interfaces
-2. **Extensibility**: New storage providers can be added without modifying core logic
-3. **Performance**: Leverage Rust's zero-cost abstractions and parallelism
-4. **Safety**: Memory and type safety guaranteed at compile time
-5. **Async-First**: Non-blocking I/O for scalable operations
-
-## Architecture Layers
+## Layers
 
 ```
-┌─────────────────────────────────────────────────────┐
-│                   CLI Interface                      │
-│                   (clap + tokio)                     │
-├─────────────────────────────────────────────────────┤
-│                 Business Logic Layer                 │
-│         (Scanning, Deduplication, Analysis)          │
-├─────────────────────────────────────────────────────┤
-│                 Storage Abstraction                  │
-│              (Strategy Pattern Traits)               │
-├──────────────┬──────────────┬──────────────┬────────┤
-│    Local     │   SmugMug    │   S3/Cloud   │  ...   │
-│   Storage    │     API      │   Storage    │        │
-├──────────────┴──────────────┴──────────────┴────────┤
-│                  Database Layer                      │
-│                    (SQLite)                         │
-├─────────────────────────────────────────────────────┤
-│              Supporting Services                     │
-│     (Config, Logging, Profiling, Content Type)      │
-└─────────────────────────────────────────────────────┘
+wupdedup (bin, src/main.rs)  ──► CLI: scan / dedupe / stats, config + CLI overrides
+└─ wupdedup (lib, src/lib.rs)
+   ├─ config     ──► defaults < config files < WUPDEDUP_* env; CLI applied by main.rs
+   ├─ storage    ──► StorageStrategy trait; local scanner; SmugMug (mock works, real client incomplete)
+   ├─ db         ──► SQLite index: sources, scans, files, hashes
+   ├─ dedupe     ──► safety gate + delete / move / archive / symlink
+   ├─ content    ──► MIME type detection (infer + extension fallback)
+   ├─ logging    ──► tracing subscriber setup
+   └─ profiler   ──► --profile: total run time
 ```
 
-## Component Architecture
+The binary is a thin layer over the library crate; tests, benches and `main.rs` all use the same `wupdedup::...` modules.
 
-### 1. CLI Layer (`main.rs`)
-- **Purpose**: Command-line interface and application entry point
-- **Technology**: clap v4 for argument parsing, tokio for async runtime
-- **Commands**:
-  - `scan`: Scan storage locations for files
-  - `stats`: Display statistics about stored data
-  - `dedupe`: Find and handle duplicate files
-  - `compare`: Compare files across storage locations
+## Modules
 
-### 2. Storage Abstraction (`storage/mod.rs`)
+### CLI (`src/main.rs`)
 
-#### Strategy Pattern Implementation
+clap derive parser with three commands:
+
+- `scan [--local PATH] [--smugmug]`: scan every configured source (`--local` sets the local root). Also the default when no command is given.
+- `dedupe [--show-only] [--strategy S] [--target-dir D] [--yes] [--dry-run]`: report duplicate groups per source; with a strategy, run the dedupe engine. Without `--yes` or with `--dry-run` nothing is changed.
+- `stats`: file count per source.
+
+Global options `--db-file`, `--log-level` and `--profile` override the loaded config only when given. Logging is initialized after the config is loaded.
+
+### Configuration (`src/config/mod.rs`)
+
+`Config { log_level, db_file, profile: { enabled }, local: Option<{ root_path }>, smugmug: Option<{ api_key, api_secret, access_token, access_token_secret, user_nickname, mock_mode }> }`.
+
+`Config::load()` loads `.env` from the current directory into the process environment, then calls `Config::load_from(".", None)`, which layers (lowest first): built-in defaults (`DEFAULT_DB_FILE = "wupdedup.db"`), optional `config.*` and `config.local.*` files, and `WUPDEDUP_*` environment variables. After the prefix, `__` separates nesting levels (`WUPDEDUP_LOCAL__ROOT_PATH` -> `local.root_path`). `load_from` accepts an explicit environment map so tests never touch the process environment.
+
+### Storage (`src/storage/`)
+
 ```rust
 #[async_trait]
 pub trait StorageStrategy: Send + Sync {
     async fn scan_tree(&self, context: &mut StorageStrategyContext) -> Result<()>;
     fn name(&self) -> &str;
 }
-
-pub struct StorageStrategyContext {
-    pub storage_strategy: Arc<dyn StorageStrategy>,
-    pub name: String,
-    pub bucket: Option<Bucket>,
-    pub file_count: usize,
-    pub node_count: usize,
-}
 ```
 
-#### Storage Providers
-- **LocalStrategy** (`storage/local.rs`): Local filesystem scanning
-- **SmugMugStrategy** (`storage/smugmug.rs`): SmugMug API integration
-- **CloudStrategy** (planned): S3, GCS, Azure Blob Storage
+`StorageStrategyContext` holds the strategy, the source (bucket) name, an optional index `Bucket` and the file/node counts of the last scan. `load_storage_strategy_contexts(&Config)` builds one context per configured source; the bucket names are `local` and `smugmug`.
 
-### 3. Database Layer (`db/mod.rs`)
+- `local.rs` (`LocalStrategy`): canonicalizes the root, refuses a root that overlaps one already indexed in the bucket, walks the tree with `walkdir` (no symlink following; only regular files by `lstat` type), hashes files in parallel with rayon (BLAKE3, 64 KiB reads), detects the MIME type, and writes rows through a `ScanWriter`. `FileInfo` is the record the dedupe engine works with (path, size, MIME, BLAKE3 hex, mtime); it converts to and from index rows.
+- `smugmug.rs` (`SmugMugStrategy`): raw `reqwest` client for the SmugMug v2 API. Authentication is a placeholder (no OAuth 1.0a signing), so real requests fail; errors are returned, never replaced by fake data. Images are stored with their `ArchivedMD5` as an `md5` digest when present.
+- `smugmug_mock.rs` (`MockSmugMugStrategy`): used when `smugmug.mock_mode = true`; generates 3 albums with 16 images, no network.
 
-#### SQLite index (`rusqlite`, bundled)
-- **Purpose**: Rebuildable cache of file metadata and digests (`docs/index-store-options-2026.md` §3)
-- **Schema** (`db/schema.sql`): `sources` (one per bucket), `scans` (one per scan run, with its root), `files` (raw path bytes, size, mtime, `seen_scan`), `hashes` (`algo`, digest; several per file). `ON DELETE CASCADE` from sources to files to hashes.
-- **Versioning**: `PRAGMA application_id` + `user_version`; a mismatch (or an old redb file) fails with "Index format changed: ... delete <path> and rescan".
-- **Writes**: one connection per process; a scan writes through `ScanWriter`, which commits in batches and, when the scan completes, deletes the rows under its root that it did not see (`seen_scan` pruning).
-- **Reads**: `stats` and `dedupe` open the file read-only (never created). Duplicate groups are `GROUP BY algo, digest, size HAVING count(*) > 1`, scoped to one bucket.
+### Index (`src/db/`)
 
-### 4. Content Analysis (`content/mod.rs`)
-- **MIME Type Detection**: Using `infer` crate for magic byte detection
-- **Content Classification**: Image, video, audio, document detection
-- **Hashing**: Blake3 for fast cryptographic hashing
-- **Future**: Perceptual hashing for media similarity
+A rebuildable cache of file metadata and digests in one SQLite file (`rusqlite` with bundled SQLite). Rationale: `docs/index-store-options-2026.md`.
 
-### 5. Configuration (`config/mod.rs`)
+- Schema (`schema.sql`): `sources` (one per bucket), `scans` (one per scan run, with its root), `files` (raw path bytes, size, mtime, dev, inode, MIME, `seen_scan`), `hashes` (`algo`, digest; several per file). `ON DELETE CASCADE` from sources to files to hashes.
+- Versioning: `PRAGMA application_id` + `user_version`. A mismatch, or a file from the earlier redb-based versions, fails with "Index format changed: ... delete <path> and rescan".
+- Writes: one connection per process. A scan writes through `ScanWriter`, which commits in batches and, on `finish()`, deletes the rows under its root that the scan did not see (`seen_scan` pruning). `Bucket::put` writes a single row (tests, small sources).
+- Reads: `stats` and `dedupe` open the file with `Mode::ReadOnly` and never create it. `Bucket::duplicate_groups()` is `GROUP BY algo, digest, size HAVING count(*) > 1`, scoped to one bucket. `find_by_hash`, `find_by_size`, `find_duplicates`, `get`, `all` and `count` serve tests and future callers.
+- `DB::open_in_memory()` gives tests and benches an index without a file.
 
-#### Configuration Hierarchy
-1. Default values
-2. Configuration files (`config.toml`, `config.local.toml`)
-3. Environment variables (`WUPDEDUP_*`)
-4. Command-line arguments
+### Dedupe engine (`src/dedupe/mod.rs`)
 
-#### Configuration Structure
-```rust
-pub struct Config {
-    pub log_level: String,
-    pub db_file: String,
-    pub profile: ProfileConfig,
-    pub local: Option<LocalConfig>,
-    pub smugmug: Option<SmugMugConfig>,
-}
+`DedupeEngine::new(strategy, dry_run).process_duplicates(&[FileInfo])` keeps `files[0]` (main.rs sorts each group by path) and handles the rest:
+
+1. Safety gate, also in dry runs: the kept file is checked once per group (regular file by `lstat`, size and mtime as scanned, re-hash matches). Each duplicate gets the same full check, the kept file's metadata is re-checked, the two must be different files (`(dev, inode)` on Unix), and their scanned hashes must agree. A failure refuses that duplicate; the reason is reported in `DedupeResult::refused`.
+2. Action:
+   - Delete: remove the duplicate.
+   - Move: rename into the target directory; a name collision gets a timestamp suffix.
+   - Archive: like Move, but keeps the duplicate's directory structure under the target.
+   - Symlink (Unix): create an absolute symlink to the kept file next to the duplicate, then rename it over the duplicate (atomic).
+3. `DedupeResult` counts deleted/moved/symlinked/archived/skipped/failed and the space freed. main.rs exits non-zero when any action failed.
+
+### Supporting modules
+
+- `content/mod.rs`: `get_type(path)` reads the first 512 bytes and asks `infer`; falls back to a small extension table, then `application/octet-stream`.
+- `logging.rs`: `parse_level` + `init`, a `tracing_subscriber` fmt layer with an `EnvFilter` (`RUST_LOG` wins over the configured level).
+- `profiler/mod.rs`: when enabled, logs the total duration of a scan.
+
+## Data flow
+
+Scan:
+
+```
+main.rs: Config::load + CLI overrides
+  -> load_storage_strategy_contexts -> DB::init(db_file) -> db.bucket(name) per context
+  -> context.scan_tree():
+       local: canonicalize root -> overlap check -> walkdir (regular files)
+              -> rayon: BLAKE3 + MIME per file -> ScanWriter batched puts -> finish (prune unseen)
 ```
 
-### 6. Logging and Observability (`logging.rs`)
-- **Structured Logging**: Using `tracing` crate
-- **Log Levels**: trace, debug, info, warn, error
-- **Output Formats**: Human-readable or JSON
-- **Integration**: OpenTelemetry compatible
+Dedupe:
 
-### 7. Profiling (`profiler/mod.rs`)
-- **CPU Profiling**: Track execution time
-- **Memory Profiling**: Monitor allocations
-- **Trace Profiling**: Flamegraph generation
-- **Benchmarking**: Performance regression detection
-
-## Data Flow
-
-### Scanning Workflow
 ```
-1. User initiates scan command
-   ↓
-2. Load configuration and initialize storage strategies
-   ↓
-3. Create database connection and buckets
-   ↓
-4. For each storage strategy:
-   a. Initialize strategy context
-   b. Walk file tree (parallel with Rayon)
-   c. For each file:
-      - Calculate hash (Blake3)
-      - Extract metadata
-      - Store in database
-   ↓
-5. Generate scan report
+main.rs: DB::open(db_file, ReadOnly) -> for each source: bucket.duplicate_groups()
+  -> print report
+  -> with --strategy: rows -> FileInfo (skip rows that are not local files or no longer exist)
+       -> sort by path -> DedupeEngine::process_duplicates (gate, then action unless dry run / no --yes)
+  -> summary; non-zero exit on failed actions
 ```
 
-### Deduplication Workflow
-```
-1. Query database for all file entries
-   ↓
-2. Group files by hash value
-   ↓
-3. Identify duplicate groups (same hash)
-   ↓
-4. For each duplicate group:
-   a. Verify duplicates (optional byte comparison)
-   b. Apply deduplication strategy:
-      - Report only
-      - Delete duplicates
-      - Create hard links
-      - Move to archive
-   ↓
-5. Update database and generate report
-```
+## Concurrency
 
-## Concurrency Model
+The CLI runs on a tokio runtime, but the local scan is synchronous inside `scan_tree`: `walkdir` lists the tree, rayon hashes in parallel, and one connection writes. The SmugMug client is async (`reqwest`). The `DB` handle is shared behind a mutex; buckets from separate threads can write concurrently (serialized by the connection).
 
-### Parallel Processing
-- **File Scanning**: Rayon parallel iterator for directory traversal
-- **Hash Calculation**: Thread pool for CPU-intensive operations
-- **Database Operations**: Arc<Database> for thread-safe access
+## Roadmap
 
-### Async Operations
-- **Network I/O**: Tokio async runtime for API calls
-- **File I/O**: Async file operations with tokio::fs
-- **Database Writes**: Batched async transactions
+Not implemented; see `docs/direction-decision-2026.md` and `docs/review-2026.md` §7 for detail.
 
-## Error Handling
-
-### Error Strategy
-```rust
-// Using anyhow for error propagation
-use anyhow::{Result, Context};
-
-// All fallible operations return Result<T>
-pub fn operation() -> Result<Data> {
-    let data = risky_operation()
-        .context("Failed to perform risky operation")?;
-    Ok(data)
-}
-```
-
-### Error Categories
-1. **Configuration Errors**: Invalid settings, missing credentials
-2. **Storage Errors**: Access denied, network failures
-3. **Database Errors**: Corruption, disk full
-4. **Content Errors**: Unsupported formats, corrupt files
-
-## Security Considerations
-
-### Credential Management
-- Environment variables for sensitive data
-- No credentials in configuration files
-- Secure token storage for OAuth
-
-### Data Integrity
-- Cryptographic hashing (Blake3)
-- Database transactions for consistency
-- Verification before destructive operations
-
-### Access Control
-- File system permissions respected
-- API rate limiting
-- Audit logging for operations
-
-## Performance Optimizations
-
-### Memory Management
-- Streaming file processing (no full file loads)
-- Bounded channels for backpressure
-- Arena allocators for bulk operations
-
-### I/O Optimization
-- Buffered readers/writers
-- Memory-mapped files for large datasets
-- Connection pooling for APIs
-
-### Caching
-- LRU cache for frequently accessed metadata
-- Hash cache to avoid recalculation
-- API response caching
-
-## Extensibility Points
-
-### Adding New Storage Providers
-1. Implement `StorageStrategy` trait
-2. Add configuration structure
-3. Register in `load_storage_strategy_contexts`
-4. Add CLI options if needed
-
-### Adding New Deduplication Algorithms
-1. Implement deduplication trait
-2. Add to algorithm registry
-3. Update CLI with new options
-
-### Adding New Content Analyzers
-1. Implement analyzer trait
-2. Register with content module
-3. Update database schema if needed
-
-## Testing Strategy
-
-### Unit Tests
-- Module-level tests for each component
-- Mock traits for dependency injection
-- Property-based testing with proptest
-
-### Integration Tests
-- End-to-end workflow tests
-- Real filesystem operations in temp directories
-- Database operation verification
-
-### Performance Tests
-- Benchmarks with criterion
-- Memory profiling with valgrind
-- Load testing with large datasets
-
-## Deployment Considerations
-
-### Binary Distribution
-- Single static binary
-- Cross-compilation for multiple platforms
-- Container images for cloud deployment
-
-### Configuration Management
-- Environment-based configuration
-- Secrets management integration
-- Configuration validation on startup
-
-### Monitoring
-- Prometheus metrics endpoint
-- Health check endpoints
-- Structured logging for aggregation
-
-## Future Architecture Enhancements
-
-### Distributed Processing
-- Worker pool architecture
-- Message queue integration
-- Distributed hash table for deduplication
-
-### Machine Learning Integration
-- Semantic deduplication
-- Content classification
-- Anomaly detection
-
-### Web Interface
-- REST API server
-- WebSocket for real-time updates
-- React/Vue.js dashboard
-
-## Conclusion
-
-The wupdedup architecture provides a solid foundation for multicloud storage management with clear separation of concerns, extensible design patterns, and performance-oriented implementation. The use of Rust ensures memory safety and performance while the modular design allows for easy extension and maintenance.
+- A `Source` abstraction replacing `StorageStrategy`: typed entries, several digests per file (MD5 alongside BLAKE3 in one read), and an optional mutation capability so dedupe asks the source instead of calling `std::fs`.
+- Remote sources through rclone (including SmugMug) and archive files as sources; cross-source matching by `(size, md5)`.
+- Plan/apply: write intended actions to a reviewable plan file and apply it later, with an action journal.
+- Scan pipeline: stream entries into hashing, skip unchanged `(size, mtime)` on rescan.
+- Near-duplicate detection for photos (perceptual hashing).
