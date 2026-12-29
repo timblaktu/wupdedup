@@ -8,8 +8,9 @@ Status: early. Local filesystem scanning and deduplication work, and every actio
 
 - `scan` walks a directory tree, hashes every regular file with BLAKE3, MD5 and SHA-1 in one read (files in parallel) and records path, size, mtime, MIME type and the digests in a SQLite index file.
 - `scan` also reads zip archives (`[[archive]]`, below) without extracting them, and attaches Google Takeout's JSON sidecar metadata to the photos it describes.
+- For photos and videos (by extension: JPEG, HEIC, AVIF, TIFF/RAW, PNG, WebP, MOV, MP4, 3GP, ...), `scan` also records the capture time and camera from the EXIF or QuickTime metadata (local files and local zip members; not for rclone remotes, where it would cost a download per file).
 - `dedupe` reports groups of files with the same size and hash within one source, and can delete, move, archive or symlink the extra copies. It also reports files found in several sources with the same size and MD5 (report only).
-- `plan` writes the actions for every duplicate to a reviewable JSON file; `apply` re-checks and executes them, recording each in a journal.
+- `plan` writes the actions for every duplicate to a reviewable JSON file; `apply` re-checks and executes them, recording each in a journal. The plan also lists, for review only, files that look like versions of one shot: same capture moment and camera, different content (a re-encoded or resized copy that kept its EXIF).
 - `stats` prints how many files each source has in the index.
 
 Symlinks, sockets, FIFOs and device files are not indexed. Scan roots are canonicalized, so the same tree reached through a relative path, an absolute path or a symlink gets the same keys. A root that overlaps a root already indexed in the same source is refused. Rescanning a root removes index entries for files that are gone.
@@ -83,9 +84,11 @@ wupdedup apply plan.json --yes
 
 The plan lists, per group of identical files, the evidence (size and digest), the file to keep and one action per other copy, with the size, digests and mtime the index recorded. Edit it before applying: delete an action to keep that copy, or swap a group's `keep` with an action's `file` to keep another copy. The same index always gives the same plan, byte for byte. A `review` section lists findings for a human; `apply` never acts on it.
 
+Review items of kind `same-moment` list files captured at the same moment by the same camera whose content differs, with the evidence (capture time, make, model, serial, each file's source, path, size and digests) and an id that stays the same across rescans. The rule is deliberately strict, to keep burst shots out: photos must record sub-seconds and a camera (make, model or serial), videos a camera; every field must match exactly. Copies with identical content are ordinary duplicate groups. Decide by hand what to keep; to act on a review item, write it into `groups` as an action.
+
 `apply` checks every action against the files right before running it, like `dedupe`: anything changed, missing, or whose kept copy changed is refused and listed; the other actions still run. It exits non-zero if an action fails. Every action is recorded in a journal, a separate SQLite file (`<db_file>.journal.db` by default; `journal_file` / `--journal-file` to move it) that survives deleting the index. Running `apply` again on the same plan file skips what is already done; moves are recorded with their source and target. `dedupe --strategy ... --yes` is a shortcut for plan + apply and is journaled too.
 
-`stats`, `dedupe` and `plan` open the index read-only and fail if it does not exist. An index written by an older wupdedup version (before the SQLite index) is rejected with a message to delete it and rescan.
+`stats`, `dedupe` and `plan` open the index read-only and fail if it does not exist. An index written by an older wupdedup version (an older schema, or the redb index before SQLite) is rejected with a message to delete it and rescan.
 
 ## Configuration
 
@@ -149,7 +152,7 @@ Nothing inside an archive is ever deleted, moved or used as the kept copy: plans
 
 ## Limitations
 
-- Exact duplicates only (same size and hash: BLAKE3 for local files and local zip members, the provider's digest for remotes). Actions apply within one local or rclone source; matches across sources, and anything inside an archive, are reported, never acted on.
+- Exact duplicates only (same size and hash: BLAKE3 for local files and local zip members, the provider's digest for remotes). Similar photos are only listed for review, and only when their EXIF names the same moment (no pixel comparison yet). Actions apply within one local or rclone source; matches across sources, and anything inside an archive, are reported, never acted on.
 - Archives: zip only (no tar); zip members compressed with bzip2, zstd, xz, LZMA or PPMd, or encrypted, are skipped with an error (keeps the build pure Rust).
 - The scan collects the directory listing in memory before hashing, and re-hashes every file on each rescan.
 - A group whose kept file changed or vanished is refused as a whole: rescan and plan again.
@@ -162,7 +165,7 @@ Planned, not implemented:
 - SmugMug through rclone.
 - Tar archives; Takeout sidecar metadata and MD5 for zips in a cloud.
 - An `undo` command over the journal.
-- Near-duplicate detection for photos (perceptual hashing). The unused `image`/`image_hasher` dependencies were removed until this is designed.
+- Near-duplicate detection for photos (perceptual hashing), listed for review like the same-moment groups.
 
 Design notes live in `docs/` (for example `docs/direction-decision-2026.md` and `docs/review-2026.md`).
 
