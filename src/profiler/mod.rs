@@ -1,15 +1,14 @@
 use anyhow::Result;
-use std::fs::File;
-use std::io::Write;
 use std::time::Instant;
 use tracing::{debug, info};
 
 use crate::config::ProfileConfig;
 
+/// Wall-clock timing of a run, enabled with `--profile`. Logs the total
+/// duration at `info` level when stopped.
 pub struct Profiler {
     config: ProfileConfig,
     start_time: Option<Instant>,
-    output_file: Option<File>,
 }
 
 impl Profiler {
@@ -17,7 +16,6 @@ impl Profiler {
         Self {
             config,
             start_time: None,
-            output_file: None,
         }
     }
 
@@ -28,27 +26,6 @@ impl Profiler {
 
         debug!("Starting profiler");
         self.start_time = Some(Instant::now());
-
-        if let Some(mode) = &self.config.mode {
-            match mode.as_str() {
-                "cpu" => {
-                    info!("CPU profiling enabled");
-                    // TODO: Implement CPU profiling using a crate like pprof
-                }
-                "memory" => {
-                    info!("Memory profiling enabled");
-                    // TODO: Implement memory profiling
-                }
-                "trace" => {
-                    info!("Trace profiling enabled");
-                    // TODO: Implement trace profiling using tracing-flame or similar
-                }
-                _ => {
-                    info!("Basic timing profiling enabled");
-                }
-            }
-        }
-
         Ok(())
     }
 
@@ -58,29 +35,11 @@ impl Profiler {
         }
 
         if let Some(start) = self.start_time {
-            let duration = start.elapsed();
-            info!("Profiling complete. Total duration: {:?}", duration);
-
-            // Write results to file if configured
-            if let Some(ref mut file) = self.output_file {
-                writeln!(file, "Total execution time: {:?}", duration)?;
-            }
+            info!("Profiling complete. Total duration: {:?}", start.elapsed());
         }
 
         debug!("Profiler stopped");
         Ok(())
-    }
-
-    #[allow(dead_code)]
-    pub fn mark(&self, label: &str) {
-        if !self.config.enabled {
-            return;
-        }
-
-        if let Some(start) = self.start_time {
-            let elapsed = start.elapsed();
-            debug!("Profile mark [{}]: {:?}", label, elapsed);
-        }
     }
 }
 
@@ -92,109 +51,21 @@ mod tests {
 
     #[test]
     fn test_profiler_disabled() {
-        let config = ProfileConfig {
-            enabled: false,
-            mode: None,
-        };
-
-        let mut profiler = Profiler::new(config);
-        assert!(profiler.start().is_ok());
-        assert!(profiler.stop().is_ok());
-        profiler.mark("test_mark");
-        // Should complete without errors when disabled
-    }
-
-    #[test]
-    fn test_profiler_basic_timing() {
-        let config = ProfileConfig {
-            enabled: true,
-            mode: None,
-        };
-
-        let mut profiler = Profiler::new(config);
-        assert!(profiler.start().is_ok());
-
-        // Simulate some work
-        thread::sleep(Duration::from_millis(10));
-
-        profiler.mark("checkpoint");
-        assert!(profiler.stop().is_ok());
-    }
-
-    #[test]
-    fn test_profiler_with_cpu_mode() {
-        let config = ProfileConfig {
-            enabled: true,
-            mode: Some("cpu".to_string()),
-        };
-
-        let mut profiler = Profiler::new(config);
-        assert!(profiler.start().is_ok());
-        assert!(profiler.stop().is_ok());
-    }
-
-    #[test]
-    fn test_profiler_with_memory_mode() {
-        let config = ProfileConfig {
-            enabled: true,
-            mode: Some("memory".to_string()),
-        };
-
-        let mut profiler = Profiler::new(config);
-        assert!(profiler.start().is_ok());
-        assert!(profiler.stop().is_ok());
-    }
-
-    #[test]
-    fn test_profiler_with_trace_mode() {
-        let config = ProfileConfig {
-            enabled: true,
-            mode: Some("trace".to_string()),
-        };
-
-        let mut profiler = Profiler::new(config);
-        assert!(profiler.start().is_ok());
-        assert!(profiler.stop().is_ok());
-    }
-
-    #[test]
-    fn test_profiler_elapsed_time() {
-        let config = ProfileConfig {
-            enabled: true,
-            mode: None,
-        };
-
-        let mut profiler = Profiler::new(config);
+        let mut profiler = Profiler::new(ProfileConfig { enabled: false });
         profiler.start().unwrap();
-
-        thread::sleep(Duration::from_millis(50));
-
-        // Check that start_time is set
-        assert!(profiler.start_time.is_some());
-
-        let elapsed = profiler.start_time.unwrap().elapsed();
-        assert!(elapsed >= Duration::from_millis(50));
-
+        assert!(profiler.start_time.is_none());
         profiler.stop().unwrap();
     }
 
     #[test]
-    fn test_profiler_multiple_marks() {
-        let config = ProfileConfig {
-            enabled: true,
-            mode: None,
-        };
-
-        let mut profiler = Profiler::new(config);
+    fn test_profiler_elapsed_time() {
+        let mut profiler = Profiler::new(ProfileConfig { enabled: true });
         profiler.start().unwrap();
 
-        profiler.mark("start_processing");
-        thread::sleep(Duration::from_millis(10));
+        thread::sleep(Duration::from_millis(20));
 
-        profiler.mark("mid_processing");
-        thread::sleep(Duration::from_millis(10));
-
-        profiler.mark("end_processing");
+        let elapsed = profiler.start_time.unwrap().elapsed();
+        assert!(elapsed >= Duration::from_millis(20));
 
         profiler.stop().unwrap();
     }

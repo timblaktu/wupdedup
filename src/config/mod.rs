@@ -16,14 +16,6 @@ pub struct Config {
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
 pub struct ProfileConfig {
     pub enabled: bool,
-    pub mode: Option<String>,
-}
-
-impl ProfileConfig {
-    #[allow(dead_code)]
-    pub fn specified(&self) -> bool {
-        self.enabled
-    }
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -150,7 +142,6 @@ mod tests {
     fn test_profile_config_default() {
         let profile = ProfileConfig::default();
         assert!(!profile.enabled);
-        assert!(profile.mode.is_none());
     }
 
     #[test]
