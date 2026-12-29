@@ -1,5 +1,5 @@
 use blake3::Hasher;
-use criterion::{black_box, criterion_group, criterion_main, BenchmarkId, Criterion, Throughput};
+use criterion::{BenchmarkId, Criterion, Throughput, black_box, criterion_group, criterion_main};
 use std::time::Duration;
 
 fn bench_blake3_hashing(c: &mut Criterion) {

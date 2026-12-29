@@ -216,9 +216,13 @@ mod tests {
         let saved_log_level = env::var("WUPDEDUP_LOG_LEVEL").ok();
         let saved_db_file = env::var("WUPDEDUP_DB_FILE").ok();
 
-        // Set test env values
-        env::set_var("WUPDEDUP_LOG_LEVEL", "debug");
-        env::set_var("WUPDEDUP_DB_FILE", "test.db");
+        // Set test env values.
+        // SAFETY (edition 2024 made set_var/remove_var unsafe): no other test in
+        // this crate mutates the process environment, and the dev shell runs
+        // tests single-threaded (RUST_TEST_THREADS=1); nextest isolates each
+        // test in its own process.
+        unsafe { env::set_var("WUPDEDUP_LOG_LEVEL", "debug") };
+        unsafe { env::set_var("WUPDEDUP_DB_FILE", "test.db") };
 
         // Load config (this would normally work in a real environment)
         // Note: In tests, the config loading might not pick up env vars properly
@@ -226,12 +230,12 @@ mod tests {
 
         // Restore env values
         match saved_log_level {
-            Some(val) => env::set_var("WUPDEDUP_LOG_LEVEL", val),
-            None => env::remove_var("WUPDEDUP_LOG_LEVEL"),
+            Some(val) => unsafe { env::set_var("WUPDEDUP_LOG_LEVEL", val) },
+            None => unsafe { env::remove_var("WUPDEDUP_LOG_LEVEL") },
         }
         match saved_db_file {
-            Some(val) => env::set_var("WUPDEDUP_DB_FILE", val),
-            None => env::remove_var("WUPDEDUP_DB_FILE"),
+            Some(val) => unsafe { env::set_var("WUPDEDUP_DB_FILE", val) },
+            None => unsafe { env::remove_var("WUPDEDUP_DB_FILE") },
         }
     }
 }

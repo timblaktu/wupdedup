@@ -232,12 +232,11 @@ async fn run_dedupe(
                 // Get file size for space calculation
                 if idx > 0 {
                     // Count all but the first as wasted space
-                    if let Ok(Some(value)) = bucket.get(file_key) {
-                        if let Ok(file_info) = serde_json::from_slice::<serde_json::Value>(&value) {
-                            if let Some(size) = file_info.get("size").and_then(|s| s.as_u64()) {
-                                total_space_wasted += size;
-                            }
-                        }
+                    if let Ok(Some(value)) = bucket.get(file_key)
+                        && let Ok(file_info) = serde_json::from_slice::<serde_json::Value>(&value)
+                        && let Some(size) = file_info.get("size").and_then(|s| s.as_u64())
+                    {
+                        total_space_wasted += size;
                     }
                 }
             }

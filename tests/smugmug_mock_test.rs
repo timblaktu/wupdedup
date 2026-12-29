@@ -55,10 +55,12 @@ async fn test_smugmug_mock_scan_integration() -> Result<()> {
     // Check that paths follow smugmug:// format
     for (_key, value) in all_items.iter().take(1) {
         let file_info: serde_json::Value = serde_json::from_slice(value)?;
-        assert!(file_info["path"]
-            .as_str()
-            .unwrap()
-            .starts_with("smugmug://"));
+        assert!(
+            file_info["path"]
+                .as_str()
+                .unwrap()
+                .starts_with("smugmug://")
+        );
         assert!(file_info["hash"].as_str().is_some());
         assert!(file_info["size"].as_u64().unwrap() > 0);
     }

@@ -3,7 +3,7 @@ use once_cell::sync::Lazy;
 use std::fs;
 use std::path::PathBuf;
 use std::sync::Mutex;
-use tempfile::{tempdir, TempDir};
+use tempfile::{TempDir, tempdir};
 use wupdedup::config::{Config, LocalConfig};
 use wupdedup::db::DB;
 

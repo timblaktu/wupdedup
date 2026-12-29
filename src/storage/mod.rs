@@ -64,30 +64,32 @@ impl StorageStrategyContext {
 pub fn load_storage_strategy_contexts(config: &Config) -> Result<Vec<StorageStrategyContext>> {
     let mut contexts = Vec::new();
 
-    if let Some(local_config) = &config.local {
-        if local_config.specified() && local_config.valid()? {
-            let strategy = Arc::new(local::LocalStrategy::new(local_config.clone()));
-            contexts.push(StorageStrategyContext::new(strategy, "local".to_string()));
-            debug!("Loaded LocalStrategy");
-        }
+    if let Some(local_config) = &config.local
+        && local_config.specified()
+        && local_config.valid()?
+    {
+        let strategy = Arc::new(local::LocalStrategy::new(local_config.clone()));
+        contexts.push(StorageStrategyContext::new(strategy, "local".to_string()));
+        debug!("Loaded LocalStrategy");
     }
 
-    if let Some(smugmug_config) = &config.smugmug {
-        if smugmug_config.specified() && smugmug_config.valid()? {
-            let strategy: Arc<dyn StorageStrategy> = if smugmug_config.mock_mode {
-                info!("Using MOCK SmugMug strategy (no real API calls)");
-                Arc::new(smugmug_mock::MockSmugMugStrategy::new(
-                    smugmug_config.clone(),
-                )?)
-            } else {
-                Arc::new(smugmug::SmugMugStrategy::new(smugmug_config.clone())?)
-            };
-            contexts.push(StorageStrategyContext::new(strategy, "smugmug".to_string()));
-            debug!(
-                "Loaded SmugMugStrategy (mock: {})",
-                smugmug_config.mock_mode
-            );
-        }
+    if let Some(smugmug_config) = &config.smugmug
+        && smugmug_config.specified()
+        && smugmug_config.valid()?
+    {
+        let strategy: Arc<dyn StorageStrategy> = if smugmug_config.mock_mode {
+            info!("Using MOCK SmugMug strategy (no real API calls)");
+            Arc::new(smugmug_mock::MockSmugMugStrategy::new(
+                smugmug_config.clone(),
+            )?)
+        } else {
+            Arc::new(smugmug::SmugMugStrategy::new(smugmug_config.clone())?)
+        };
+        contexts.push(StorageStrategyContext::new(strategy, "smugmug".to_string()));
+        debug!(
+            "Loaded SmugMugStrategy (mock: {})",
+            smugmug_config.mock_mode
+        );
     }
 
     if contexts.is_empty() {
@@ -257,10 +259,12 @@ mod tests {
 
         let result = load_storage_strategy_contexts(&config);
         assert!(result.is_err());
-        assert!(result
-            .unwrap_err()
-            .to_string()
-            .contains("No storage strategies"));
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("No storage strategies")
+        );
     }
 
     #[test]

@@ -4,8 +4,8 @@ use std::path::Path;
 use tempfile::TempDir;
 use wupdedup::config::LocalConfig;
 use wupdedup::db::DB;
-use wupdedup::storage::local::LocalStrategy;
 use wupdedup::storage::StorageStrategyContext;
+use wupdedup::storage::local::LocalStrategy;
 
 fn create_test_files(dir: &Path) -> Result<()> {
     // Create test directory structure

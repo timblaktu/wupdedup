@@ -9,8 +9,8 @@ use serial_test::serial;
 use std::fs;
 use std::sync::Arc;
 use std::time::Duration;
-use wupdedup::storage::local::LocalStrategy;
 use wupdedup::storage::StorageStrategyContext;
+use wupdedup::storage::local::LocalStrategy;
 
 #[rstest]
 #[tokio::test]

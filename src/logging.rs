@@ -1,6 +1,6 @@
 use anyhow::Result;
-use tracing::{debug, Level};
-use tracing_subscriber::{fmt, prelude::*, EnvFilter};
+use tracing::{Level, debug};
+use tracing_subscriber::{EnvFilter, fmt, prelude::*};
 
 pub fn init(log_level: &str) -> Result<()> {
     // Convert string log level to tracing Level
