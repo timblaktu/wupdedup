@@ -87,6 +87,18 @@ impl ScanWriter {
         Ok(())
     }
 
+    /// End a scan that did not see the whole source (the listing failed):
+    /// commit the rows it did see, prune nothing, and mark it aborted. Rows
+    /// missing from a partial listing may still exist.
+    pub fn abort(mut self) -> Result<ScanSummary> {
+        self.flush()?;
+        // Drop marks the scan aborted.
+        Ok(ScanSummary {
+            written: self.written,
+            pruned: 0,
+        })
+    }
+
     /// Commit the rest, remove rows under the root that this scan did not
     /// see, and mark the scan complete, all in one transaction.
     pub fn finish(mut self) -> Result<ScanSummary> {

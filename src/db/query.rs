@@ -4,7 +4,24 @@ use anyhow::Result;
 use rusqlite::params;
 use std::collections::HashMap;
 
-use super::{Bucket, FileRow, load_rows, lock};
+use super::{Bucket, DB, FILE_COLUMNS, FileRow, attach_hashes, file_row_at, load_rows, lock};
+
+/// Digest algorithms in order of preference for grouping within one source.
+/// Each file is grouped by the first of these it has (any other algorithm
+/// sorts after them, by name), so a file with several digests appears in one
+/// group, not once per algorithm. BLAKE3 first: local-vs-local groups, which
+/// may be acted on, never rest on MD5 or SHA-1 alone.
+pub const PREFERRED_ALGOS: [&str; 4] = ["blake3", "sha256", "sha1", "md5"];
+
+/// SQL rank of the algorithm column `col` in [`PREFERRED_ALGOS`].
+fn algo_rank(col: &str) -> String {
+    let mut sql = format!("CASE {col}");
+    for (i, algo) in PREFERRED_ALGOS.iter().enumerate() {
+        sql.push_str(&format!(" WHEN '{algo}' THEN {i}"));
+    }
+    sql.push_str(&format!(" ELSE {} END", PREFERRED_ALGOS.len()));
+    sql
+}
 
 /// Files of one source that share size and digest.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -18,18 +35,25 @@ pub struct DuplicateGroup {
 
 impl Bucket {
     /// Duplicate groups within this bucket only: rows with the same
-    /// `(algo, digest, size)`. Rows of other buckets never join a group, so
-    /// a SmugMug key is never acted on as a local path.
+    /// `(algo, digest, size)`, where each row takes part under its preferred
+    /// algorithm only ([`PREFERRED_ALGOS`]). Rows of other buckets never join
+    /// a group, so a SmugMug key is never acted on as a local path.
     pub fn duplicate_groups(&self) -> Result<Vec<DuplicateGroup>> {
         let conn = lock(&self.conn)?;
-        let mut stmt = conn.prepare_cached(
+        // Correlated subquery instead of a window function: keeps the query
+        // inside the SQL subset Turso supports.
+        let sql = format!(
             "SELECT h.algo, h.value, f.size \
              FROM files f JOIN hashes h ON h.file_id = f.id \
-             WHERE f.source_id = ?1 \
+             WHERE f.source_id = ?1 AND h.algo = ( \
+               SELECT p.algo FROM hashes p WHERE p.file_id = f.id \
+               ORDER BY {}, p.algo LIMIT 1) \
              GROUP BY h.algo, h.value, f.size \
              HAVING count(*) > 1 \
              ORDER BY h.algo, h.value, f.size",
-        )?;
+            algo_rank("p.algo")
+        );
+        let mut stmt = conn.prepare_cached(&sql)?;
         let keys = stmt
             .query_map([self.source_id], |r| {
                 Ok((
@@ -44,8 +68,13 @@ impl Bucket {
         for (algo, value, size) in keys {
             let files = load_rows(
                 &conn,
-                "f.source_id = ?1 AND f.size = ?4 AND EXISTS (SELECT 1 FROM hashes h \
-                 WHERE h.file_id = f.id AND h.algo = ?2 AND h.value = ?3)",
+                &format!(
+                    "f.source_id = ?1 AND f.size = ?4 AND EXISTS (SELECT 1 FROM hashes h \
+                     WHERE h.file_id = f.id AND h.algo = ?2 AND h.value = ?3) \
+                     AND ?2 = (SELECT p.algo FROM hashes p WHERE p.file_id = f.id \
+                     ORDER BY {}, p.algo LIMIT 1)",
+                    algo_rank("p.algo")
+                ),
                 params![self.source_id, algo, value, size],
             )?;
             groups.push(DuplicateGroup {
@@ -88,5 +117,69 @@ impl Bucket {
             "f.source_id = ?1 AND f.size = ?2",
             params![self.source_id, size as i64],
         )
+    }
+}
+
+/// A file row with the name of the source it belongs to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SourcedRow {
+    pub source: String,
+    pub row: FileRow,
+}
+
+/// Files in at least two different sources with the same size and MD5, the
+/// digest cloud providers list most often (SmugMug's `ArchivedMD5`, Drive,
+/// S3). Evidence for a report: nothing acts on these groups.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CrossSourceGroup {
+    pub md5: String,
+    pub size: u64,
+    /// At least two rows from at least two sources, sorted by source, path.
+    pub files: Vec<SourcedRow>,
+}
+
+impl DB {
+    /// Groups of files that share `(size, md5)` across sources. Groups whose
+    /// files all sit in one source are left out: `Bucket::duplicate_groups`
+    /// reports those, by the source's preferred digest.
+    pub fn cross_source_groups(&self) -> Result<Vec<CrossSourceGroup>> {
+        let conn = lock(&self.conn)?;
+        let mut stmt = conn.prepare_cached(
+            "SELECT h.value, f.size FROM files f JOIN hashes h ON h.file_id = f.id \
+             WHERE h.algo = 'md5' \
+             GROUP BY h.value, f.size \
+             HAVING count(DISTINCT f.source_id) > 1 \
+             ORDER BY h.value, f.size",
+        )?;
+        let keys = stmt
+            .query_map([], |r| Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, i64>(1)?)))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+
+        let mut members = conn.prepare_cached(&format!(
+            "SELECT s.name, {FILE_COLUMNS} FROM files f \
+             JOIN sources s ON s.id = f.source_id \
+             JOIN hashes h ON h.file_id = f.id \
+             WHERE h.algo = 'md5' AND h.value = ?1 AND f.size = ?2 \
+             ORDER BY s.name, f.path"
+        ))?;
+        let mut groups = Vec::with_capacity(keys.len());
+        for (value, size) in keys {
+            let rows = members
+                .query_map(params![value, size], |r| {
+                    Ok((r.get::<_, String>(0)?, file_row_at(r, 1)?))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            let mut files = Vec::with_capacity(rows.len());
+            for (source, (id, mut row)) in rows {
+                attach_hashes(&conn, &mut row, id)?;
+                files.push(SourcedRow { source, row });
+            }
+            groups.push(CrossSourceGroup {
+                md5: String::from_utf8_lossy(&value).into_owned(),
+                size: size as u64,
+                files,
+            });
+        }
+        Ok(groups)
     }
 }

@@ -5,10 +5,13 @@
 -- Kept inside the SQL subset Turso supports (no WITHOUT ROWID, no
 -- extensions) so a later move to a pure-Rust engine stays cheap.
 
--- One row per user-facing bucket ("local", "smugmug", ...).
+-- One row per user-facing bucket ("local", "smugmug", ...). kind names the
+-- Source implementation that scans it ('local', 'smugmug', 'rclone', ...);
+-- NULL until the first scan. Only 'local' rows are ever acted on as paths.
 CREATE TABLE sources (
   id        INTEGER PRIMARY KEY,
   name      TEXT NOT NULL UNIQUE,
+  kind      TEXT,
   last_scan INTEGER                       -- id of the last complete scan
 ) STRICT;
 
@@ -33,6 +36,8 @@ CREATE TABLE files (
   dev       INTEGER,
   inode     INTEGER,
   mime      TEXT,
+  object_id TEXT,                         -- provider object id, when the source has one
+  provenance TEXT,                        -- 'live' | 'takeout:<date>' | 'exporter:<tool>'
   seen_scan INTEGER NOT NULL,             -- last scan that saw it (pruning)
   UNIQUE (source_id, path)
 ) STRICT;
