@@ -229,6 +229,19 @@ async fn run_dedupe(
         println!("\nNo duplicate files found.");
     }
 
+    // Copies of one file in different sources, matched by size + MD5 (the
+    // digest cloud providers list). Report only: never acted on.
+    let cross = db.cross_source_groups()?;
+    if !cross.is_empty() {
+        println!("\n=== Same file in several sources (size + MD5, report only) ===");
+        for group in &cross {
+            println!("\nMD5: {} ({} bytes)", group.md5, group.size);
+            for file in &group.files {
+                println!("  [{}] {}", file.source, file.row.key());
+            }
+        }
+    }
+
     println!("\n=== Summary ===");
     println!("Total duplicate groups: {}", total_duplicate_groups);
     println!("Total duplicate files:  {}", total_duplicate_files);
@@ -274,6 +287,16 @@ async fn run_dedupe(
             // Process duplicates from each bucket
             for bucket_name in &bucket_names {
                 let bucket = db.bucket(bucket_name)?;
+                // Only local trees are acted on: other sources' keys are not
+                // local paths, even when they carry a BLAKE3 digest.
+                let kind = bucket.kind()?;
+                if kind.as_deref() != Some("local") {
+                    debug!(
+                        "Not acting on source '{}' (kind {:?}): not a local tree",
+                        bucket_name, kind
+                    );
+                    continue;
+                }
 
                 for group in bucket.duplicate_groups()? {
                     let hash = &group.hash;
