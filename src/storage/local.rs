@@ -37,7 +37,7 @@ impl LocalStrategy {
             size: metadata.len(),
             file_type,
             hash,
-            modified: metadata.modified()?.into(),
+            modified: jiff::Timestamp::try_from(metadata.modified()?)?,
         })
     }
 
@@ -130,13 +130,13 @@ pub struct FileInfo {
     pub size: u64,
     pub file_type: String,
     pub hash: String,
-    pub modified: chrono::DateTime<chrono::Utc>,
+    pub modified: jiff::Timestamp,
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::Utc;
+    use jiff::Timestamp;
 
     #[test]
     fn test_file_info_serialization() {
@@ -145,7 +145,7 @@ mod tests {
             size: 1024,
             file_type: "text/plain".to_string(),
             hash: "abc123def456".to_string(),
-            modified: Utc::now(),
+            modified: Timestamp::now(),
         };
 
         // Serialize
@@ -176,5 +176,17 @@ mod tests {
         assert_eq!(file_info.size, 2048);
         assert_eq!(file_info.file_type, "application/pdf");
         assert_eq!(file_info.hash, "xyz789abc456");
+        assert_eq!(file_info.modified.to_string(), "2024-01-01T12:00:00Z");
+    }
+
+    #[test]
+    fn test_file_info_reads_chrono_era_timestamps() {
+        // Index entries written before the chrono -> jiff switch carry
+        // chrono's RFC 3339 output with nanoseconds; they must still load.
+        let json_str = r#"{"path": "/a", "size": 1, "file_type": "t", "hash": "h",
+            "modified": "2025-09-30T08:15:42.123456789Z"}"#;
+        let file_info: FileInfo = serde_json::from_str(json_str).unwrap();
+        assert_eq!(file_info.modified.as_second(), 1_759_220_142);
+        assert_eq!(file_info.modified.subsec_nanosecond(), 123_456_789);
     }
 }

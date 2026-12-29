@@ -141,7 +141,7 @@ impl DedupeEngine {
 
                 // Add timestamp if file already exists at target
                 let final_target = if target_path.exists() {
-                    let timestamp = chrono::Utc::now().timestamp();
+                    let timestamp = jiff::Timestamp::now().as_second();
                     let stem = target_path.file_stem().unwrap_or_default();
                     let ext = target_path.extension();
                     let new_name = if let Some(ext) = ext {
