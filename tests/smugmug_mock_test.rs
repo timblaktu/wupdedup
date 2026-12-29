@@ -24,6 +24,7 @@ async fn test_smugmug_mock_scan_integration() -> Result<()> {
             user_nickname: Some("test_user".to_string()),
             mock_mode: true, // Enable mock mode
         }),
+        rclone: Vec::new(),
     };
 
     // Load sources (should use the mock)

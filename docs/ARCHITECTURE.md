@@ -8,7 +8,7 @@ This describes the code as it is. Planned work is listed under [Roadmap](#roadma
 wupdedup (bin, src/main.rs)  ──► CLI: scan / dedupe / stats, config + CLI overrides
 └─ wupdedup (lib, src/lib.rs)
    ├─ config     ──► defaults < config files < WUPDEDUP_* env; CLI applied by main.rs
-   ├─ storage    ──► Source trait + scan loop; LocalSource; SmugMug (mock works, real client incomplete)
+   ├─ storage    ──► Source trait + scan loop; LocalSource; RcloneSource; SmugMug (mock works, real client incomplete)
    ├─ db         ──► SQLite index: sources, scans, files, hashes
    ├─ dedupe     ──► safety gate + delete / move / archive / symlink
    ├─ content    ──► MIME type detection (infer + extension fallback)
@@ -59,9 +59,10 @@ pub trait Mutator: Send + Sync {
 }
 ```
 
-Sources only list and read. `scan::scan_source(&dyn Source, &DB)` is the one place a listing reaches the index: it opens the bucket with `DB::source_bucket(name, kind)` (refusing a bucket of another kind), refuses a scan root that overlaps one already indexed in the bucket, writes each entry through a `ScanWriter`, and prunes unseen rows only when the listing ended without error. An `Err` item in the stream means the listing is incomplete: the rows seen so far are kept, nothing is pruned, the scan is marked aborted and the error is returned. `load_sources(&Config)` builds one source per configured section; the bucket names are `local` and `smugmug`. `HashKind` uses rclone's algorithm names (`blake3`, `md5`, `sha1`, `sha256`, others verbatim).
+Sources only list and read. `scan::scan_source(&dyn Source, &DB)` is the one place a listing reaches the index: it opens the bucket with `DB::source_bucket(name, kind)` (refusing a bucket of another kind), refuses a scan root that overlaps one already indexed in the bucket, writes each entry through a `ScanWriter`, and prunes unseen rows only when the listing ended without error. An `Err` item in the stream means the listing is incomplete: the rows seen so far are kept, nothing is pruned, the scan is marked aborted and the error is returned. `load_sources(&Config)` builds one source per configured section; the bucket names are `local`, `smugmug` and the `name` of each `[[rclone]]` table. `HashKind` uses rclone's algorithm names (`blake3`, `md5`, `sha1`, `sha256`, others verbatim).
 
 - `local.rs` (`LocalSource`): canonicalizes the root at construction, walks the tree with `walkdir` on its own thread (no symlink following; only regular files by `lstat` type), hashes files in parallel with rayon (BLAKE3 + MD5 + SHA-1 in one read, `hash.rs`), detects the MIME type, records `(dev, inode)`, and streams entries over a bounded channel. `LocalFs` is the local `Mutator`. `FileInfo` is the record the dedupe engine works with (path, size, MIME, BLAKE3 hex, mtime), rebuilt from index rows.
+- `rclone.rs` (`RcloneSource`, `Rclone`): runs the `rclone` binary (from `WUPDEDUP_RCLONE` or PATH; the Nix package wraps a pinned one onto PATH), checks it is >= 1.72 at construction, and always passes `--ask-password=false` and the configured `--config`. `list` streams `rclone lsjson -R --files-only --hash --hash-type ...` line by line from a tokio task; explicit hash types are required because plain `--hash` makes the local backend compute every algorithm (`docs/rclone-analysis-2026.md`). With no `hash_types` configured, the first of md5, sha1, sha256 that `rclone backend features` reports is used. A non-zero rclone exit becomes a final `Err` (incomplete listing, no pruning). Keys are full rclone paths (`remote:dir/file`), so the root is the pruning prefix and keys go back to rclone unchanged; a bare `remote:` root scans the whole bucket. Files without a provider hash are counted as needing a download (not fetched yet); objects of unknown size (-1) are skipped. `open` is `rclone cat`, and the read fails when rclone exits non-zero. Read-only: `mutator()` is None until plan/apply adds rclone mutations.
 - `smugmug.rs` (`SmugMugSource`): raw `reqwest` client for the SmugMug v2 API, to be retired for rclone (plan 002 P6). Authentication is a placeholder (no OAuth 1.0a signing), so real requests fail; errors are returned, never replaced by fake data. The listing is all or nothing; images carry their id and their `ArchivedMD5` as an `md5` digest when present.
 - `smugmug_mock.rs` (`MockSmugMugSource`): used when `smugmug.mock_mode = true`; lists 3 albums with 16 images, no network.
 
@@ -118,13 +119,13 @@ main.rs: DB::open(db_file, ReadOnly) -> for each source: bucket.duplicate_groups
 
 ## Concurrency
 
-The CLI runs on a tokio runtime. `LocalSource::list` walks on a plain thread and hashes on the rayon pool, sending entries over a bounded tokio channel; the async scan loop consumes the stream and one connection writes. `Mutator` is synchronous. The SmugMug client is async (`reqwest`). The `DB` handle is shared behind a mutex; buckets from separate threads can write concurrently (serialized by the connection).
+The CLI runs on a tokio runtime. `LocalSource::list` walks on a plain thread and hashes on the rayon pool, sending entries over a bounded tokio channel; the async scan loop consumes the stream and one connection writes. `RcloneSource::list` reads rclone's stdout on a tokio task (the child is killed when the stream is dropped). `Mutator` is synchronous. The SmugMug client is async (`reqwest`). The `DB` handle is shared behind a mutex; buckets from separate threads can write concurrently (serialized by the connection).
 
 ## Roadmap
 
 Not implemented; see `docs/direction-decision-2026.md` and `docs/review-2026.md` §7 for detail.
 
-- Remote sources through rclone (including SmugMug) behind `Source`, and archive files as sources.
+- SmugMug through rclone (PR #9963), rclone mutations for remotes marked read-write, and archive files as sources.
 - Plan/apply: write intended actions to a reviewable plan file and apply it later, with an action journal.
 - Scan pipeline: stream entries into hashing, skip unchanged `(size, mtime)` on rescan.
 - Near-duplicate detection for photos (perceptual hashing).

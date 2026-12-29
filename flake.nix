@@ -30,6 +30,11 @@
         # Create crane library with our toolchain
         craneLib = (crane.mkLib pkgs).overrideToolchain toolchain;
 
+        # rclone owns all cloud access (plan 002 D4): RcloneSource runs this
+        # binary. It is put on the installed program's PATH, in the devShell
+        # and in the test check (tests/rclone_test.rs runs it over temp dirs).
+        rclone = pkgs.rclone;
+
         # WORKAROUND: since Rust 1.90, x86_64-unknown-linux-gnu links with the
         # bundled rust-lld by default. That bypasses the Nix ld-wrapper, so
         # binaries get no RUNPATH to Nix store libs and fail at runtime with
@@ -41,7 +46,14 @@
 
         # Common build arguments shared across all derivations
         commonArgs = {
-          src = craneLib.cleanCargoSource ./.;
+          # cleanCargoSource keeps only Rust/Cargo files; the index schema
+          # (src/db/schema.sql, include_str!) must reach the sandbox too.
+          src = pkgs.lib.cleanSourceWith {
+            src = ./.;
+            filter = path: type:
+              (pkgs.lib.hasSuffix ".sql" path) || (craneLib.filterCargoSources path type);
+            name = "source";
+          };
           strictDeps = true;
 
           # Runtime dependencies and system libraries. No OpenSSL: reqwest
@@ -80,6 +92,13 @@
           # Set the nix shell name for proper prompt detection
           name = "wupdedup";
 
+          # Pinned rclone first on PATH (WUPDEDUP_RCLONE overrides it). The
+          # package's checkPhase runs cargo test, so rclone is needed there too.
+          nativeBuildInputs = [ pkgs.makeWrapper rclone ];
+          postInstall = ''
+            wrapProgram $out/bin/wupdedup --prefix PATH : ${rclone}/bin
+          '';
+
           # Additional metadata
           meta = with pkgs.lib; {
             description = "A high-performance file deduplication and multicloud storage management tool";
@@ -107,6 +126,7 @@
           partitions = 1;
           partitionType = "count";
           cargoNextestExtraArgs = "--all-features";
+          nativeBuildInputs = [ rclone ];
         });
 
         # Formatting check
@@ -169,6 +189,9 @@
 
             # sqlite3 CLI for inspecting the index (the app links its own bundled SQLite)
             sqlite
+
+            # RcloneSource runs it; tests/rclone_test.rs needs it
+            rclone
           ];
 
           # Development environment variables
@@ -216,6 +239,7 @@
           packages = with pkgs; [
             cargo-nextest
             cargo-audit
+            rclone
           ];
         };
 
