@@ -301,9 +301,16 @@ impl Bucket {
         Ok(results)
     }
 
-    // Find duplicate files by hash
+    // Find duplicate files by hash, within this bucket only.
+    //
+    // The hash index is shared by all buckets, so entries whose key is not
+    // in this bucket's table are dropped: a local file and a SmugMug image
+    // with the same hash are not a duplicate group of either bucket, and a
+    // key from another bucket must never be acted on as a local path.
     pub fn find_duplicates(&self) -> Result<HashMap<String, Vec<String>>> {
+        let table_def: TableDefinition<&str, &[u8]> = TableDefinition::new(&self.name);
         let read_txn = self.database.begin_read()?;
+        let table = read_txn.open_table(table_def)?;
         let hash_idx = read_txn.open_table(HASH_INDEX)?;
 
         let mut hash_files: HashMap<String, Vec<String>> = HashMap::new();
@@ -315,6 +322,9 @@ impl Bucket {
 
             // Extract hash from composite key "hash:key"
             if let Some(colon_pos) = composite.find(':') {
+                if table.get(file_key.value())?.is_none() {
+                    continue;
+                }
                 let hash = &composite[..colon_pos];
                 hash_files
                     .entry(hash.to_string())
@@ -451,6 +461,44 @@ mod tests {
         // Scan for post prefix
         let posts = bucket.scan_prefix("post:").unwrap();
         assert_eq!(posts.len(), 1);
+    }
+
+    #[test]
+    fn test_find_duplicates_is_bucket_scoped() {
+        let temp_dir = TempDir::new().unwrap();
+        let db_path = temp_dir.path().join("test.db");
+        let db = DB::init(db_path.to_str().unwrap()).unwrap();
+        let local = db.bucket("local").unwrap();
+        let smugmug = db.bucket("smugmug").unwrap();
+
+        let meta = |hash: &str| FileMetadata {
+            hash: Some(hash.to_string()),
+            size: Some(1),
+            file_type: None,
+        };
+
+        // One local file and one SmugMug image share a hash: no group in
+        // either bucket.
+        local
+            .put_with_indexes("/data/a.jpg", b"{}", Some(meta("aaaa")))
+            .unwrap();
+        smugmug
+            .put_with_indexes("smugmug:album:1", b"{}", Some(meta("aaaa")))
+            .unwrap();
+        assert!(local.find_duplicates().unwrap().is_empty());
+        assert!(smugmug.find_duplicates().unwrap().is_empty());
+
+        // Two local files and one SmugMug image: the local group holds only
+        // the local keys.
+        local
+            .put_with_indexes("/data/b.jpg", b"{}", Some(meta("aaaa")))
+            .unwrap();
+        let dups = local.find_duplicates().unwrap();
+        assert_eq!(dups.len(), 1);
+        let mut keys = dups["aaaa"].clone();
+        keys.sort();
+        assert_eq!(keys, vec!["/data/a.jpg", "/data/b.jpg"]);
+        assert!(smugmug.find_duplicates().unwrap().is_empty());
     }
 
     #[test]
