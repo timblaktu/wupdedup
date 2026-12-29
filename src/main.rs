@@ -1,16 +1,9 @@
-mod config;
-mod content;
-mod db;
-mod dedupe;
-mod logging;
-mod profiler;
-mod storage;
-
 use anyhow::Result;
 use clap::{Parser, Subcommand, ValueEnum};
 use std::path::PathBuf;
-use storage::local::FileInfo;
 use tracing::{debug, error, info, warn};
+use wupdedup::storage::local::FileInfo;
+use wupdedup::{config, db, dedupe, logging, profiler, storage};
 
 #[derive(Parser, Debug)]
 #[command(name = "wupdedup")]

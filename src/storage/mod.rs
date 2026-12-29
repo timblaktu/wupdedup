@@ -14,7 +14,6 @@ pub mod smugmug_mock;
 #[async_trait]
 pub trait StorageStrategy: Send + Sync {
     async fn scan_tree(&self, context: &mut StorageStrategyContext) -> Result<()>;
-    #[allow(dead_code)]
     fn name(&self) -> &str;
 }
 

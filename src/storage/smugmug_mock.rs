@@ -7,15 +7,14 @@ use crate::db::FileRow;
 use crate::storage::{StorageStrategy, StorageStrategyContext};
 
 /// Mock SmugMug strategy for testing without real API credentials
-pub struct MockSmugMugStrategy {
-    #[allow(dead_code)] // Config stored for potential future use in mock behavior
-    config: SmugMugConfig,
-}
+pub struct MockSmugMugStrategy;
 
 impl MockSmugMugStrategy {
-    pub fn new(config: SmugMugConfig) -> Result<Self> {
+    /// The mock ignores the credentials; the config parameter keeps the
+    /// constructor interchangeable with the real strategy.
+    pub fn new(_config: SmugMugConfig) -> Result<Self> {
         info!("Creating MOCK SmugMug strategy (no real API calls will be made)");
-        Ok(Self { config })
+        Ok(Self)
     }
 
     /// Generate mock albums with realistic data
