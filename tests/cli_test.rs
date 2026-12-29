@@ -473,6 +473,16 @@ fn test_dedupe_archive_strategy() -> Result<()> {
         !file2.exists(),
         "Duplicate should be archived from original location"
     );
+    // Keys are canonical absolute paths; the archive mirrors them under
+    // the archive dir without the leading '/'.
+    let canonical_file2 = fs::canonicalize(&subdir)?.join("file2.dat");
+    let archived = archive_dir.join(canonical_file2.strip_prefix("/")?);
+    assert_eq!(
+        fs::read_to_string(&archived)?,
+        content,
+        "Archived file should exist at {}",
+        archived.display()
+    );
 
     Ok(())
 }
@@ -763,6 +773,49 @@ fn test_dedupe_symlink_in_scanned_tree_keeps_target() -> Result<()> {
 
     assert_eq!(fs::read_to_string(&target)?, "the only real copy");
     assert!(fs::symlink_metadata(&link)?.file_type().is_symlink());
+
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn test_dedupe_symlink_strategy() -> Result<()> {
+    let temp_dir = TempDir::new()?;
+    let test_dir = temp_dir.path().join("test_files");
+    fs::create_dir_all(&test_dir)?;
+    let keep = test_dir.join("a.txt");
+    let dup = test_dir.join("sub").join("b.txt");
+    fs::create_dir_all(dup.parent().unwrap())?;
+    fs::write(&keep, "symlink me")?;
+    fs::write(&dup, "symlink me")?;
+    let db_file = temp_dir.path().join("test.db");
+
+    // Relative root: the link target must still be absolute.
+    Command::cargo_bin("wupdedup")?
+        .current_dir(temp_dir.path())
+        .arg("--db-file")
+        .arg(&db_file)
+        .arg("scan")
+        .arg("--local")
+        .arg("test_files")
+        .assert()
+        .success();
+
+    Command::cargo_bin("wupdedup")?
+        .current_dir(temp_dir.path())
+        .arg("--db-file")
+        .arg(&db_file)
+        .arg("dedupe")
+        .arg("--strategy")
+        .arg("symlink")
+        .arg("--yes")
+        .assert()
+        .success();
+
+    assert!(fs::symlink_metadata(&keep)?.is_file());
+    assert!(fs::symlink_metadata(&dup)?.file_type().is_symlink());
+    assert_eq!(fs::read_link(&dup)?, fs::canonicalize(&keep)?);
+    assert_eq!(fs::read_to_string(&dup)?, "symlink me");
 
     Ok(())
 }

@@ -198,19 +198,40 @@ impl DedupeEngine {
             DedupeStrategy::Symlink => {
                 #[cfg(unix)]
                 {
-                    fs::remove_file(duplicate)?;
-                    std::os::unix::fs::symlink(original, duplicate).with_context(|| {
+                    // Absolute target, so the link does not resolve relative
+                    // to the duplicate's directory.
+                    let target = fs::canonicalize(original).with_context(|| {
+                        format!("Failed to resolve kept file {}", original.display())
+                    })?;
+                    // Create the link next to the duplicate, then rename it
+                    // over the duplicate: rename is atomic, so on any failure
+                    // the duplicate is still there.
+                    let file_name = duplicate
+                        .file_name()
+                        .ok_or_else(|| anyhow::anyhow!("Invalid file name"))?;
+                    let tmp = duplicate.with_file_name(format!(
+                        ".{}.wupdedup-tmp-{}",
+                        file_name.to_string_lossy(),
+                        std::process::id()
+                    ));
+                    std::os::unix::fs::symlink(&target, &tmp).with_context(|| {
                         format!(
-                            "Failed to create symlink from {} to {}",
-                            duplicate.display(),
-                            original.display()
+                            "Failed to create temporary symlink {} to {}",
+                            tmp.display(),
+                            target.display()
                         )
                     })?;
-                    info!(
-                        "Symlinked: {} -> {}",
-                        duplicate.display(),
-                        original.display()
-                    );
+                    if let Err(e) = fs::rename(&tmp, duplicate) {
+                        let _ = fs::remove_file(&tmp);
+                        return Err(e).with_context(|| {
+                            format!(
+                                "Failed to replace {} with a symlink to {}",
+                                duplicate.display(),
+                                target.display()
+                            )
+                        });
+                    }
+                    info!("Symlinked: {} -> {}", duplicate.display(), target.display());
                     Ok(DedupeAction::Symlinked)
                 }
                 #[cfg(not(unix))]
@@ -714,6 +735,65 @@ mod tests {
         assert_eq!(result.deleted, 0);
         assert_eq!(result.space_freed, 0);
         assert!(result.refused[0].contains("same device and inode"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_dedupe_engine_symlink() {
+        let engine = DedupeEngine::new(DedupeStrategy::Symlink, false);
+        let temp_dir = TempDir::new().unwrap();
+        let root = fs::canonicalize(temp_dir.path()).unwrap();
+        let keep = root.join("keep").join("a.txt");
+        let dup = root.join("other").join("b.txt");
+        fs::create_dir_all(keep.parent().unwrap()).unwrap();
+        fs::create_dir_all(dup.parent().unwrap()).unwrap();
+        fs::write(&keep, "linked content").unwrap();
+        fs::write(&dup, "linked content").unwrap();
+
+        let result = engine
+            .process_duplicates(&records(&[keep.clone(), dup.clone()]))
+            .unwrap();
+
+        assert_eq!(result.symlinked, 1);
+        assert_eq!(result.failed, 0);
+        assert!(fs::symlink_metadata(&dup).unwrap().file_type().is_symlink());
+        let link_target = fs::read_link(&dup).unwrap();
+        assert!(link_target.is_absolute(), "{link_target:?}");
+        assert_eq!(link_target, keep);
+        assert_eq!(fs::read_to_string(&dup).unwrap(), "linked content");
+        assert!(fs::symlink_metadata(&keep).unwrap().is_file());
+        // No temporary link left behind.
+        let leftovers: Vec<_> = fs::read_dir(dup.parent().unwrap())
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(leftovers, vec![std::ffi::OsString::from("b.txt")]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_dedupe_engine_symlink_failure_keeps_duplicate() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let engine = DedupeEngine::new(DedupeStrategy::Symlink, false);
+        let temp_dir = TempDir::new().unwrap();
+        let keep = temp_dir.path().join("a.txt");
+        let locked = temp_dir.path().join("locked");
+        fs::create_dir(&locked).unwrap();
+        let dup = locked.join("b.txt");
+        fs::write(&keep, "content").unwrap();
+        fs::write(&dup, "content").unwrap();
+        let recs = records(&[keep.clone(), dup.clone()]);
+
+        // The temp link cannot be created in a read-only directory; the
+        // duplicate must survive untouched.
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o555)).unwrap();
+        let result = engine.process_duplicates(&recs).unwrap();
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
+
+        assert_eq!(result.failed, 1);
+        assert!(fs::symlink_metadata(&dup).unwrap().is_file());
+        assert_eq!(fs::read_to_string(&dup).unwrap(), "content");
     }
 
     #[test]
