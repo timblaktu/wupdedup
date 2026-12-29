@@ -5,7 +5,7 @@
 //! loop ([`scan::scan_source`]) consumes the listing and writes it through
 //! the index's batch writer. Design: `docs/cloud-access-options-2026.md` §6.
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use async_trait::async_trait;
 use futures_util::stream::BoxStream;
 use std::fmt;
@@ -19,6 +19,7 @@ use crate::db::FileRow;
 
 pub mod hash;
 pub mod local;
+pub mod rclone;
 pub mod scan;
 pub mod smugmug;
 pub mod smugmug_mock;
@@ -230,6 +231,22 @@ pub fn load_sources(config: &Config) -> Result<Vec<Box<dyn Source>>> {
         debug!("Loaded SmugMugSource (mock: {})", smugmug_config.mock_mode);
     }
 
+    for rclone_config in &config.rclone {
+        let source = rclone::RcloneSource::from_config(rclone_config).with_context(|| {
+            format!(
+                "Cannot use rclone remote '{}' ({})",
+                rclone_config.name, rclone_config.remote
+            )
+        })?;
+        debug!(
+            "Loaded RcloneSource '{}' at {} (hashes: {:?})",
+            rclone_config.name,
+            source.root(),
+            source.hashes()
+        );
+        sources.push(Box::new(source));
+    }
+
     if sources.is_empty() {
         anyhow::bail!("No sources specified in config");
     }
@@ -263,6 +280,7 @@ mod tests {
                 user_nickname: Some("test_user".to_string()),
                 mock_mode: false,
             }),
+            rclone: Vec::new(),
         }
     }
 

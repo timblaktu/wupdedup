@@ -11,6 +11,9 @@ pub struct Config {
     pub profile: ProfileConfig,
     pub local: Option<LocalConfig>,
     pub smugmug: Option<SmugMugConfig>,
+    /// rclone remotes to scan, one `[[rclone]]` table each.
+    #[serde(default)]
+    pub rclone: Vec<RcloneConfig>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
@@ -40,6 +43,24 @@ impl LocalConfig {
         }
         Ok(true)
     }
+}
+
+/// One remote scanned through rclone. rclone holds the credentials (in its
+/// own config file); wupdedup stores none.
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+pub struct RcloneConfig {
+    /// Bucket name in the index.
+    pub name: String,
+    /// rclone path to list: `remote:`, `remote:dir`, `:local:/dir`.
+    pub remote: String,
+    /// Digests to list (rclone names: md5, sha1, quickxor, ...). Empty:
+    /// the first of md5, sha1, sha256 the backend supports.
+    #[serde(default)]
+    pub hash_types: Vec<String>,
+    /// rclone config file (default: rclone's own, e.g.
+    /// `~/.config/rclone/rclone.conf`).
+    #[serde(default)]
+    pub config_file: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -134,6 +155,7 @@ impl Default for Config {
             profile: ProfileConfig::default(),
             local: None,
             smugmug: None,
+            rclone: Vec::new(),
         }
     }
 }
@@ -151,6 +173,7 @@ mod tests {
         assert!(!config.profile.enabled);
         assert!(config.local.is_none());
         assert!(config.smugmug.is_none());
+        assert!(config.rclone.is_empty());
     }
 
     #[test]
@@ -255,6 +278,36 @@ mod tests {
         assert_eq!(config.db_file, "from-local.db");
         assert!(config.profile.enabled);
         assert_eq!(config.local.unwrap().root_path, PathBuf::from("/data"));
+    }
+
+    #[test]
+    fn test_load_rclone_remotes_from_file() {
+        let dir = TempDir::new().unwrap();
+        std::fs::write(
+            dir.path().join("config.toml"),
+            "[[rclone]]\nname = \"gdrive\"\nremote = \"gdrive:Photos\"\n\n\
+             [[rclone]]\nname = \"nas\"\nremote = \"nas:\"\nhash_types = [\"md5\", \"sha1\"]\n\
+             config_file = \"/etc/rclone.conf\"\n",
+        )
+        .unwrap();
+        let config = Config::load_from(dir.path(), env(&[])).unwrap();
+        assert_eq!(
+            config.rclone,
+            vec![
+                RcloneConfig {
+                    name: "gdrive".into(),
+                    remote: "gdrive:Photos".into(),
+                    hash_types: vec![],
+                    config_file: None,
+                },
+                RcloneConfig {
+                    name: "nas".into(),
+                    remote: "nas:".into(),
+                    hash_types: vec!["md5".into(), "sha1".into()],
+                    config_file: Some(PathBuf::from("/etc/rclone.conf")),
+                },
+            ]
+        );
     }
 
     #[test]

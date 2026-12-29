@@ -105,6 +105,7 @@ impl TestFixture {
                 root_path: self.root_path.clone(),
             }),
             smugmug: None,
+            rclone: Vec::new(),
             profile: Default::default(),
         }
     }

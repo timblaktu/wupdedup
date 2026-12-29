@@ -30,6 +30,11 @@
         # Create crane library with our toolchain
         craneLib = (crane.mkLib pkgs).overrideToolchain toolchain;
 
+        # rclone owns all cloud access (plan 002 D4): RcloneSource runs this
+        # binary. It is put on the installed program's PATH, in the devShell
+        # and in the test check (tests/rclone_test.rs runs it over temp dirs).
+        rclone = pkgs.rclone;
+
         # WORKAROUND: since Rust 1.90, x86_64-unknown-linux-gnu links with the
         # bundled rust-lld by default. That bypasses the Nix ld-wrapper, so
         # binaries get no RUNPATH to Nix store libs and fail at runtime with
@@ -80,6 +85,12 @@
           # Set the nix shell name for proper prompt detection
           name = "wupdedup";
 
+          # Pinned rclone first on PATH (WUPDEDUP_RCLONE overrides it).
+          nativeBuildInputs = [ pkgs.makeWrapper ];
+          postInstall = ''
+            wrapProgram $out/bin/wupdedup --prefix PATH : ${rclone}/bin
+          '';
+
           # Additional metadata
           meta = with pkgs.lib; {
             description = "A high-performance file deduplication and multicloud storage management tool";
@@ -107,6 +118,7 @@
           partitions = 1;
           partitionType = "count";
           cargoNextestExtraArgs = "--all-features";
+          nativeBuildInputs = [ rclone ];
         });
 
         # Formatting check
@@ -169,6 +181,9 @@
 
             # sqlite3 CLI for inspecting the index (the app links its own bundled SQLite)
             sqlite
+
+            # RcloneSource runs it; tests/rclone_test.rs needs it
+            rclone
           ];
 
           # Development environment variables
@@ -216,6 +231,7 @@
           packages = with pkgs; [
             cargo-nextest
             cargo-audit
+            rclone
           ];
         };
 
