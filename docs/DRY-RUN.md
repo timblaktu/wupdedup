@@ -34,6 +34,8 @@ Check each one: `rclone lsf smugmug: --max-depth 1`, same for `gdrive:` and `one
 
 **Approving a localhost login on the phone** (Drive, OneDrive): rclone waits on `http://127.0.0.1:53682/`, which only the laptop can reach. Get the provider's real login link with `curl -s -o /dev/null -w '%{redirect_url}\n' 'http://127.0.0.1:53682/auth?state=...'`, approve it on the phone, then copy the address of the "can't reach localhost" page it lands on (`http://localhost:53682/?code=...&state=...`) and request it on the laptop with `curl -s '<that address>'` within a few minutes. rclone answers "Success!" and stores the token.
 
+**Drive login: one process, check the scope.** rclone's drive backend sets its OAuth scope only in the first config step, so a stepwise non-interactive login (`rclone config update gdrive --continue ...`, a new process per step) asks Google for FULL `drive` access even with `scope = drive.readonly`. Log in with `rclone config reconnect gdrive:` instead (one process) and, before approving, check that the login link says `scope=...auth%2Fdrive.readonly`. Confirm afterwards with Google's tokeninfo endpoint (`https://oauth2.googleapis.com/tokeninfo?access_token=...`).
+
 **OneDrive Personal Vault**: listing it fails while it is locked (`invalidResourceId: ObjectHandle is Invalid`) and the scan then stops as incomplete. Exclude it: `export RCLONE_EXCLUDE='/Personal Vault/**'` in the shell that runs wupdedup (rclone reads its flags from `RCLONE_*` variables).
 
 SmugMug's support comes from rclone PR #9963 plus a `permissions` patch. The wupdedup Nix package and dev shell put this patched rclone on PATH. Check with `rclone help backend smugmug | grep -i permissions`.
