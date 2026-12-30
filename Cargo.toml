@@ -1,0 +1,93 @@
+[package]
+name = "wupdedup"
+version = "0.1.0"
+edition = "2024"
+authors = ["Tim Blaktu"]
+description = "A modular multicloud storage management and deduplication tool"
+license = "MIT"
+repository = "https://github.com/timblaktu/wupdedup"
+
+# Lint configuration - treat warnings as errors in CI
+[lints.rust]
+warnings = "deny"
+dead_code = "warn"  # Allow dead_code during development with explicit #[allow()]
+unused_imports = "deny"
+unused_variables = "deny"
+
+[dependencies]
+# Core dependencies
+tokio = { version = "1.41", features = ["full"] }
+async-trait = "0.1"
+anyhow = "1.0"
+
+# Database
+rusqlite = { version = "0.44", features = ["bundled"] }
+
+# Configuration
+config = "0.15"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"                # rclone lsjson / backend features output
+dotenvy = "0.15"
+
+# Logging
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+# CLI
+clap = { version = "4.5", features = ["derive"] }
+
+# File operations
+walkdir = "3"
+rayon = "1.10"
+blake3 = "1.5"
+md-5 = "0.11"                     # cloud providers (SmugMug, Drive, S3 ETag) list MD5
+sha1 = "0.11"                     # OneDrive personal, Box, pCloud list SHA-1
+futures-util = { version = "0.3", default-features = false, features = ["std"] }  # Source::list streams
+infer = "0.22"
+reqwest = { version = "0.13", features = ["json"] }  # rustls is the default TLS backend since 0.13
+jiff = { version = "1.1.1", features = ["serde"] }
+# Takeout / exporter zips (ArchiveSource). Pure Rust only: no bzip2, zstd,
+# xz or AES (C or extra crates); deflate via zlib-rs, deflate64 decode.
+# EXIF / QuickTime capture metadata (similarity stage 0). Pure Rust.
+nom-exif = "3.8.3"
+zip = { version = "9.10", default-features = false, features = ["deflate-flate2-zlib-rs", "deflate64", "jiff-1"] }
+# Perceptual hash (similarity stage 1). Exact pin: hash values are part of
+# the stored profile (src/similarity/phash.rs PROFILE) and changed between
+# majors before; bump image_hasher and image together and change PROFILE.
+image_hasher = { version = "=4.0.2", default-features = false, features = ["imagers"] }
+# Pure-Rust decoders only: no AVIF (dav1d is C), no HEIC (libheif is C).
+image = { version = "0.25.10", default-features = false, features = ["jpeg", "png", "gif", "webp", "bmp", "tiff"] }
+
+[dev-dependencies]
+tempfile = "3.14"
+pretty_assertions = "1.4"
+criterion = "0.8"
+proptest = "1.5"
+assert_cmd = "2.0"
+predicates = "3.1"
+
+[profile.release]
+lto = true
+codegen-units = 1
+opt-level = 3
+
+[profile.dev]
+opt-level = 0
+
+# Optimize dependencies (SQLite, blake3, serde, ...) in dev/test builds:
+# the test suite spends most of its time inside them. Our own crate stays
+# at opt-level 0 for fast rebuilds and debuggability.
+[profile.dev.package."*"]
+opt-level = 2
+
+[[bench]]
+name = "hash_benchmark"
+harness = false
+
+[[bench]]
+name = "db_benchmark"
+harness = false
+
+[[bench]]
+name = "scan_benchmark"
+harness = false
