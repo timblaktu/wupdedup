@@ -628,6 +628,7 @@ mod tests {
             hash_types: vec![],
             config_file: None,
             read_write: false,
+            phash: false,
         }];
         for (remotes, expect) in [
             (Remotes::none(), "no [[rclone]] remote named 'pics'"),

@@ -371,6 +371,8 @@ pub struct RcloneSource {
     rclone: Rclone,
     read_write: bool,
     provenance: Provenance,
+    /// Download new images during scans for their perceptual hash.
+    phash: bool,
 }
 
 /// What [`RcloneSource::stat_many`] found.
@@ -446,6 +448,7 @@ impl RcloneSource {
             rclone,
             read_write: false,
             provenance,
+            phash: false,
         })
     }
 
@@ -465,7 +468,8 @@ impl RcloneSource {
             .collect();
         Ok(
             Self::new(config.name.clone(), &config.remote, hashes, rclone)?
-                .with_read_write(config.read_write),
+                .with_read_write(config.read_write)
+                .with_phash(config.phash),
         )
     }
 
@@ -503,6 +507,16 @@ impl RcloneSource {
             warn!("{} is inside an archive: staying read-only", self.root);
         }
         self.read_write = read_write && !self.is_archive();
+        self
+    }
+
+    /// Builder: download new images during complete scans to compute their
+    /// perceptual hash ([`Source::phash_images`]). Each content is
+    /// downloaded once: its BLAKE3 is remembered under the listed digest
+    /// (`content_aliases`), so rescans reuse the hash. Files listed without
+    /// any digest are never downloaded for it.
+    pub fn with_phash(mut self, phash: bool) -> Self {
+        self.phash = phash;
         self
     }
 
@@ -807,6 +821,10 @@ impl Source for RcloneSource {
     fn mutator(&self) -> Option<&dyn Mutator> {
         self.read_write.then_some(self as &dyn Mutator)
     }
+
+    fn phash_images(&self) -> bool {
+        self.phash
+    }
 }
 
 /// Mutations of objects under the source's root. Reached through
@@ -1075,6 +1093,7 @@ mod tests {
             },
             read_write: false,
             provenance: Provenance::Live,
+            phash: false,
         };
         assert_eq!(
             src("photos:").relative(b"photos:a/b.jpg").unwrap(),
@@ -1141,6 +1160,7 @@ mod tests {
             },
             read_write: false,
             provenance: Provenance::Live,
+            phash: false,
         };
         assert_eq!(
             src.lsjson_args(),

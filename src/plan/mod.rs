@@ -7,8 +7,8 @@
 //! and one action per other copy. Each action carries the evidence it relies
 //! on (size, digests and mtime as indexed) and a stable id derived from its
 //! content. The `review` section lists findings for a human (similar but
-//! not identical files: same-moment groups since P12, perceptual hashes in
-//! P13); `apply` never executes it.
+//! not identical files: same-moment groups (P12) and similar-image groups
+//! by perceptual hash (P13)); `apply` never executes it.
 //!
 //! The plan id is the BLAKE3 hash of the plan file's bytes: editing a plan
 //! (removing an action, choosing another file to keep) makes a new plan.
@@ -198,8 +198,10 @@ pub struct Group {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ReviewItem {
     /// Stable id of the finding (for `same-moment`: a hash of the moment
-    /// and camera, [`crate::similarity::MomentKey::id`]). Optional in files
-    /// written by hand.
+    /// and camera, [`crate::similarity::MomentKey::id`]; for
+    /// `similar-image`: a hash of the group's content digests,
+    /// [`crate::similarity::images::group_id`]). Optional in files written
+    /// by hand.
     #[serde(default)]
     pub id: String,
     /// What kind of finding (`same-moment`, `similar-image`, ...).
@@ -493,8 +495,37 @@ pub fn finish_groups(groups: &mut [Group]) {
 ///
 /// The `review` section gets the same-moment groups of every source
 /// ([`crate::similarity`]): files captured at one moment by one camera with
-/// different content. They are never actions.
+/// different content, then the similar-image groups (perceptual hashes
+/// within the default threshold). They are never actions.
 pub fn build_plan(db: &DB, strategy: &DedupeStrategy) -> Result<Plan> {
+    build_plan_with(db, strategy, &ReviewOptions::default())
+}
+
+/// Settings of the plan's `review` section.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReviewOptions {
+    /// Hamming threshold of similar-image groups (bits of 64).
+    pub phash_threshold: u32,
+}
+
+impl Default for ReviewOptions {
+    fn default() -> Self {
+        Self {
+            phash_threshold: crate::similarity::DEFAULT_PHASH_THRESHOLD,
+        }
+    }
+}
+
+impl From<&crate::config::SimilarityConfig> for ReviewOptions {
+    fn from(c: &crate::config::SimilarityConfig) -> Self {
+        Self {
+            phash_threshold: c.phash_threshold,
+        }
+    }
+}
+
+/// [`build_plan`] with explicit review settings.
+pub fn build_plan_with(db: &DB, strategy: &DedupeStrategy, review: &ReviewOptions) -> Result<Plan> {
     let strategy = match strategy {
         DedupeStrategy::Move(dir) => DedupeStrategy::Move(std::path::absolute(dir)?),
         DedupeStrategy::Archive(dir) => DedupeStrategy::Archive(std::path::absolute(dir)?),
@@ -552,6 +583,10 @@ pub fn build_plan(db: &DB, strategy: &DedupeStrategy) -> Result<Plan> {
     }
     finish_groups(&mut plan.groups);
     plan.review = crate::similarity::same_moment_review(db)?;
+    plan.review.extend(crate::similarity::similar_image_review(
+        db,
+        review.phash_threshold,
+    )?);
     Ok(plan)
 }
 

@@ -108,6 +108,7 @@ impl TestFixture {
             smugmug: None,
             rclone: Vec::new(),
             archive: Vec::new(),
+            similarity: Default::default(),
             profile: Default::default(),
         }
     }

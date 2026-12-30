@@ -72,6 +72,7 @@ impl Remote {
             hash_types: vec!["md5".into()],
             config_file: Some(self.config.clone()),
             read_write,
+            phash: false,
         }
     }
 
@@ -459,6 +460,7 @@ async fn test_zip_in_remote_lists_as_read_only_archive() -> Result<()> {
         hash_types: vec![],
         config_file: Some(remote.config.clone()),
         read_write: true,
+        phash: false,
     };
     let err = RcloneSource::from_config(&rclone_config).err().unwrap();
     assert!(err.to_string().contains("read-only"), "{err}");

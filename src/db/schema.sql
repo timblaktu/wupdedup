@@ -70,3 +70,34 @@ CREATE TABLE captures (
   serial     TEXT                         -- BodySerialNumber
 ) STRICT;
 CREATE INDEX captures_time ON captures(time);
+
+-- Perceptual hash (src/similarity/phash.rs) of an image content, keyed by
+-- the content's BLAKE3 digest, so identical copies (in any source) are
+-- hashed once and rescans reuse the row. Not tied to files rows: kept when
+-- files go away (a cache; deleting the index drops it). profile names the
+-- algorithm, sizes, filter and crate versions; hashes of different
+-- profiles are never compared. phash is 16 lowercase hex digits, NULL when
+-- the image could not be decoded (error says why; not retried until the
+-- content or the profile changes). width/height of the oriented image.
+CREATE TABLE phashes (
+  blake3  BLOB NOT NULL,                  -- lowercase hex digest as bytes, as hashes.value
+  profile TEXT NOT NULL,
+  phash   TEXT,
+  width   INTEGER,
+  height  INTEGER,
+  error   TEXT,
+  PRIMARY KEY (blake3, profile)
+) STRICT;
+
+-- BLAKE3 digest of a content known by another digest: learned when a file
+-- of a source that lists no BLAKE3 (an rclone remote with phash = true) is
+-- downloaded for its perceptual hash. Lets rescans find the phash without
+-- downloading again, and tells byte-identical copies apart from similar
+-- ones across sources. A cache like phashes.
+CREATE TABLE content_aliases (
+  algo   TEXT NOT NULL,                   -- 'md5' | 'sha1' | ...
+  value  BLOB NOT NULL,                   -- lowercase hex digest as bytes
+  size   INTEGER NOT NULL,
+  blake3 BLOB NOT NULL,
+  PRIMARY KEY (algo, value, size)
+) STRICT;

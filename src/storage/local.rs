@@ -177,6 +177,10 @@ impl Source for LocalSource {
         Ok(Box::pin(file))
     }
 
+    fn phash_images(&self) -> bool {
+        true
+    }
+
     fn mutator(&self) -> Option<&dyn Mutator> {
         Some(&self.fs)
     }

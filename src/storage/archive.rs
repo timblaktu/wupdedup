@@ -733,6 +733,11 @@ impl Source for ArchiveSource {
             pos: 0,
         }))
     }
+
+    /// Members are streamed from the local zip (one reopen per member).
+    fn phash_images(&self) -> bool {
+        true
+    }
 }
 
 #[cfg(test)]

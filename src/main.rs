@@ -207,10 +207,13 @@ async fn run_scan(config: &config::Config) -> Result<()> {
     for source in &sources {
         let report = storage::scan_source(source.as_ref(), &db).await?;
         info!(
-            "Scan complete for {}: {} files indexed, {} stale entries removed",
+            "Scan complete for {}: {} files indexed, {} stale entries removed, \
+             {} image hashes computed, {} reused",
             source.name(),
             report.entries,
-            report.pruned
+            report.pruned,
+            report.images.computed,
+            report.images.reused
         );
     }
 
@@ -311,7 +314,7 @@ async fn run_dedupe(
     if !show_only && total_duplicate_groups > 0 {
         if let Some(strat) = strategy {
             let dedupe_strategy = to_dedupe_strategy(strat, target_dir.as_deref())?;
-            let plan = plan::build_plan(&db, &dedupe_strategy)?;
+            let plan = plan::build_plan_with(&db, &dedupe_strategy, &(&config.similarity).into())?;
             db.close()?;
             let bytes = plan.to_bytes()?;
             let plan_id = plan::plan_id(&bytes);
@@ -409,7 +412,7 @@ fn run_plan(
     let strategy = to_dedupe_strategy(strategy, target_dir.as_deref())?;
     // Read-only: a typo in --db-file never creates an empty index.
     let db = db::DB::open(&config.db_file, db::Mode::ReadOnly)?;
-    let plan = plan::build_plan(&db, &strategy)?;
+    let plan = plan::build_plan_with(&db, &strategy, &(&config.similarity).into())?;
     db.close()?;
     let bytes = plan.to_bytes()?;
     let summary = format!(

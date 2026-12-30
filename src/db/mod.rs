@@ -19,19 +19,21 @@ use tracing::{debug, info};
 
 use crate::media::{Capture, CaptureKind};
 
+mod phash;
 mod query;
 mod writer;
 
 #[cfg(test)]
 mod tests;
 
+pub use phash::{PhashCandidate, PhashOutcome, PhashRecord, PhashedFile};
 pub use query::{CapturedFile, CrossSourceGroup, DuplicateGroup, PREFERRED_ALGOS, SourcedRow};
 pub use writer::{ScanSummary, ScanWriter};
 
 /// `PRAGMA application_id` of a wupdedup index: ASCII "wupd".
 pub const APPLICATION_ID: i32 = 0x7775_7064;
 /// `PRAGMA user_version`; bump on any change to `schema.sql`.
-pub const SCHEMA_VERSION: i32 = 4;
+pub const SCHEMA_VERSION: i32 = 5;
 
 const SCHEMA: &str = include_str!("schema.sql");
 

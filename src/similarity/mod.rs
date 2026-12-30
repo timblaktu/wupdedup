@@ -28,6 +28,23 @@
 //!
 //! `OffsetTimeOriginal` is not part of the key (converters often drop it);
 //! the offsets seen are listed in the evidence.
+//!
+//! Stage 1, similar images (P13): [`images`] groups contents whose 64-bit
+//! perceptual hash ([`phash`]) lies within a Hamming threshold, with
+//! czkawka's grouping ([`group`], [`bktree`]; MIT, see NOTICE). Its items
+//! have kind [`KIND_SIMILAR_IMAGE`].
+
+pub mod bktree;
+#[doc(hidden)]
+pub mod fixture;
+pub mod group;
+pub mod images;
+pub mod phash;
+
+pub use images::{
+    DEFAULT_PHASH_THRESHOLD, KIND_SIMILAR_IMAGE, MAX_PHASH_THRESHOLD, PhashReport,
+    hash_source_images, similar_image_review,
+};
 
 use anyhow::Result;
 use serde_json::json;
