@@ -68,10 +68,21 @@ wupdedup apply plan.json         # safety check report only: no --yes, nothing c
 wupdedup dedupe --show-only      # also lists the same file found in several sources
 ```
 
-Review `plan.json`: `groups` are identical files (same size and digest), `review` lists same-moment shots and look-alike images to check by eye.
+Review `plan.json`: `groups` are identical files (same size and digest), `review` lists same-moment shots and look-alike images to check by eye. `apply` without `--yes` prints one "Refusing ... read-only" line per action on a read-only remote and writes no journal; redirect it to a file for large plans.
+
+Quick summaries of a plan:
+
+```bash
+jq '{groups: (.groups|length), actions: ([.groups[].actions[]]|length)}' plan.json
+jq '[.groups[] | .size * (.actions|length)] | add / 1e9' plan.json          # GB the actions would free
+jq -r '[.groups[].actions[].file.path | split(":")[1] | split("/")[0]] | group_by(.) | map("\(length)\t\(.[0])") | .[]' plan.json | sort -rn | head
+```
+
+First real run (SmugMug only, 2026-12-30): `scan` listed 90,538 files in 3 minutes (index 27 MB, nothing downloaded); the plan has 15,224 groups with 16,798 delete actions worth about 71 GB, 12,490 of them under `Backups/`. `review` is empty because remotes get no EXIF or look-alike data unless `phash = true`.
 
 ## Known limits (tracked in plan 002)
 
 - **Copies across sources:** plans only act within one source (in each group the copy whose path sorts first is kept). The same photo on SmugMug and on Drive is listed by `wupdedup dedupe --show-only` under "Same file in several sources", never acted on, and is not in `plan.json` yet.
+- **Repeated SmugMug paths:** SmugMug allows two images with the same name in one album, and the index keys files by path, so such pairs collapse to one row (90,538 listed, 87,902 indexed on the first run). They are neither grouped nor acted on until rclone exposes SmugMug image IDs.
 - **OneDrive:** rclone lists only QuickXorHash for OneDrive, not MD5, so OneDrive files are counted as "needing a download" and don't join cross-source groups yet (task P17).
 - **Look-alike images on remotes:** off by default, because each image is downloaded once (`phash = true` per remote turns it on). HEIC, AVIF and RAW are not fingerprinted.
