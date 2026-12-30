@@ -19,3 +19,8 @@ data_*/
 
 .claude/
 CLAUDE.md
+
+# Local secrets and machine-specific config: never commit
+.env
+.env.*
+config.local.toml
