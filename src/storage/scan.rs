@@ -6,7 +6,7 @@ use std::path::Path;
 use tracing::{info, warn};
 
 use super::Source;
-use crate::db::{Bucket, DB};
+use crate::db::{Bucket, DB, PruneLimit};
 use crate::similarity::{PhashReport, hash_source_images};
 
 /// What one scan of one source did.
@@ -19,6 +19,16 @@ pub struct ScanReport {
     /// The perceptual-hash pass over the source's images (all zero when the
     /// source does not opt in, [`Source::phash_images`]).
     pub images: PhashReport,
+}
+
+/// How a scan treats a large prune.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct ScanOptions {
+    /// Prune however many rows a complete listing no longer contains, also
+    /// on sources that guard prunes ([`Source::guard_prune`]). Default
+    /// false: such a source keeps the rows when the prune exceeds
+    /// [`PruneLimit::default`].
+    pub accept_removals: bool,
 }
 
 /// Refuse a root that is an ancestor or a descendant of a different root
@@ -50,6 +60,19 @@ fn check_overlap(root: &Path, bucket: &Bucket) -> Result<()> {
 /// ([`Source::phash_images`]) gets its images without a perceptual hash
 /// read and hashed ([`hash_source_images`]); a failed listing skips that.
 pub async fn scan_source(source: &dyn Source, db: &DB) -> Result<ScanReport> {
+    scan_source_with(source, db, ScanOptions::default()).await
+}
+
+/// [`scan_source`] with options. A source that guards prunes
+/// ([`Source::guard_prune`]) keeps its rows when a complete listing would
+/// prune more than [`PruneLimit::default`] of them, unless
+/// `options.accept_removals`: the scan is then recorded as aborted and the
+/// error (a [`crate::db::PruneHeld`]) says how to accept the removals.
+pub async fn scan_source_with(
+    source: &dyn Source,
+    db: &DB,
+    options: ScanOptions,
+) -> Result<ScanReport> {
     let bucket = db.source_bucket(source.name(), source.kind())?;
     let root = source.scan_root();
     if let Some(root) = root {
@@ -99,7 +122,14 @@ pub async fn scan_source(source: &dyn Source, db: &DB) -> Result<ScanReport> {
     }
     drop(stream);
 
-    let summary = writer.finish()?;
+    let limit = (source.guard_prune() && !options.accept_removals).then(PruneLimit::default);
+    let summary = writer.finish_limited(limit).with_context(|| {
+        format!(
+            "Scan of '{}' kept its old entries ({} listed, nothing removed)",
+            source.name(),
+            entries
+        )
+    })?;
     if summary.pruned > 0 {
         info!(
             "Removed {} index entries of '{}' that are gone",
@@ -135,6 +165,7 @@ mod tests {
         name: String,
         entries: Vec<Entry>,
         fail: bool,
+        guard: bool,
     }
 
     #[async_trait]
@@ -161,6 +192,9 @@ mod tests {
         async fn open(&self, _path: &[u8]) -> Result<Reader> {
             bail!("fake source has no content")
         }
+        fn guard_prune(&self) -> bool {
+            self.guard
+        }
     }
 
     fn fake(name: &str, entries: Vec<Entry>, fail: bool) -> FakeSource {
@@ -168,7 +202,76 @@ mod tests {
             name: name.to_string(),
             entries,
             fail,
+            guard: false,
         }
+    }
+
+    /// A guarded fake source listing `n` entries named `f0000`...
+    fn guarded(n: usize) -> FakeSource {
+        let entries = (0..n)
+            .map(|i| {
+                let key = format!("f{i:04}");
+                Entry::new("cloud", key.as_str(), 1).with_hash(HashKind::Md5, &key)
+            })
+            .collect();
+        FakeSource {
+            guard: true,
+            ..fake("cloud", entries, false)
+        }
+    }
+
+    fn count(db: &DB) -> usize {
+        db.bucket("cloud").unwrap().count().unwrap()
+    }
+
+    /// DoD (P21): a guarded source whose complete listing lost many rows
+    /// keeps them; accepting the removals prunes them.
+    #[tokio::test]
+    async fn test_guarded_source_holds_back_a_large_prune() {
+        let db = DB::open_in_memory().unwrap();
+        assert_eq!(
+            scan_source(&guarded(1000), &db).await.unwrap().entries,
+            1000
+        );
+
+        // 150 of 1000 gone (15% > 10%, >= 100 rows): held back.
+        let err = scan_source(&guarded(850), &db).await.unwrap_err();
+        let held = err
+            .downcast_ref::<crate::db::PruneHeld>()
+            .unwrap_or_else(|| panic!("{err:#}"));
+        assert_eq!((held.written, held.stale), (850, 150));
+        assert!(format!("{err:#}").contains("--accept-removals"), "{err:#}");
+        assert_eq!(count(&db), 1000);
+
+        // A small drop (5%) prunes as usual.
+        assert_eq!(scan_source(&guarded(950), &db).await.unwrap().pruned, 50);
+        assert_eq!(count(&db), 950);
+
+        // Accepting the removals prunes a large drop too.
+        let accept = ScanOptions {
+            accept_removals: true,
+        };
+        let report = scan_source_with(&guarded(500), &db, accept).await.unwrap();
+        assert_eq!(report.pruned, 450);
+        assert_eq!(count(&db), 500);
+    }
+
+    /// Below the row minimum a large ratio still prunes, and unguarded
+    /// sources (local trees) are never held back.
+    #[tokio::test]
+    async fn test_small_or_unguarded_prunes_are_not_held() {
+        let db = DB::open_in_memory().unwrap();
+        scan_source(&guarded(150), &db).await.unwrap();
+        // 99 of 150 gone: 66%, but under 100 rows.
+        assert_eq!(scan_source(&guarded(51), &db).await.unwrap().pruned, 99);
+
+        let db = DB::open_in_memory().unwrap();
+        let unguarded = |n| FakeSource {
+            guard: false,
+            ..guarded(n)
+        };
+        scan_source(&unguarded(1000), &db).await.unwrap();
+        assert_eq!(scan_source(&unguarded(10), &db).await.unwrap().pruned, 990);
     }
 
     /// DoD: a local file and an entry of another source with the same size

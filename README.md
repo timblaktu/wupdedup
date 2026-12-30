@@ -135,9 +135,15 @@ hash_types = ["md5"]         # optional; default: the first of md5, sha1, sha256
 config_file = "/path/rclone.conf"  # optional; default: rclone's own config
 read_write = false           # optional; true lets apply delete and move files on this remote
 phash = false                # optional; true downloads each new image once for its perceptual hash
+exclude = []                 # optional; rclone --exclude patterns for this remote's listing only
+extra_args = []              # optional; more rclone flags for every call on this remote
 ```
 
 Listing uses the provider's stored hashes (`rclone lsjson --hash`) and never downloads; files on backends without hashes are counted as needing a download. Remotes are read-only unless `read_write = true`: `apply` refuses actions on any other remote. Plans delete remote duplicates only (other strategies apply to local files; a remote move can be written into the plan by hand). Before acting, `apply` looks the files up again on the remote and refuses any whose size or provider digest changed; the deletes then run in one rclone process. rclone >= 1.72 must be on PATH (the Nix package and dev shell provide it), or set `WUPDEDUP_RCLONE` to the binary.
+
+rclone options are per remote. `exclude` (`["/Personal Vault/**"]`) goes only to that remote's listing; a directory pattern (`**` or a trailing `/`) turns off rclone's fast ListR listing for that remote, which on Google Drive is about 7x slower, so keep Drive free of excludes. `extra_args` (`["--drive-skip-shortcuts", "--checkers", "16"]`) go to every rclone call on that remote; filter and log flags are refused there. Global `RCLONE_EXCLUDE`, `RCLONE_MAX_AGE` and the other `RCLONE_*` filter and log variables are refused, because they would reach every remote and `rclone delete`.
+
+A scan prunes index rows only after a complete listing. rclone can exit 0 with a short listing (rclone issue #10791), so a listing that logged an ERROR counts as incomplete, and a complete listing of an rclone remote that would remove more than 10% of its rows (and at least 100) keeps them and stops with a message. After `apply` deleted files, or after adding an `exclude`, rescan with `wupdedup scan --accept-removals`.
 
 Zip archives (Google Takeout parts, exporter zips) are scanned read-only, one `[[archive]]` table per zip:
 

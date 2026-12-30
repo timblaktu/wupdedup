@@ -36,7 +36,7 @@ Check each one: `rclone lsf smugmug: --max-depth 1`, same for `gdrive:` and `one
 
 **Drive login: one process, check the scope.** rclone's drive backend sets its OAuth scope only in the first config step, so a stepwise non-interactive login (`rclone config update gdrive --continue ...`, a new process per step) asks Google for FULL `drive` access even with `scope = drive.readonly`. Log in with `rclone config reconnect gdrive:` instead (one process) and, before approving, check that the login link says `scope=...auth%2Fdrive.readonly`. Confirm afterwards with Google's tokeninfo endpoint (`https://oauth2.googleapis.com/tokeninfo?access_token=...`).
 
-**OneDrive Personal Vault**: listing it fails while it is locked (`invalidResourceId: ObjectHandle is Invalid`) and the scan then stops as incomplete. Exclude it: `export RCLONE_EXCLUDE='/Personal Vault/**'` in the shell that runs wupdedup (rclone reads its flags from `RCLONE_*` variables).
+**OneDrive Personal Vault**: listing it fails while it is locked (`invalidResourceId: ObjectHandle is Invalid`) and the scan then stops as incomplete. Exclude it in the OneDrive source only: `exclude = ["/Personal Vault/**"]` (section 3). Never set a global `RCLONE_EXCLUDE`: it reaches every remote and turns off Drive's fast ListR listing (257,868 files took about 51 minutes instead of 7, `docs/rclone-listing-research-2026.md`); wupdedup refuses to run with it.
 
 SmugMug's support comes from rclone PR #9963 plus a `permissions` patch. The wupdedup Nix package and dev shell put this patched rclone on PATH. Check with `rclone help backend smugmug | grep -i permissions`.
 
@@ -56,10 +56,12 @@ remote = "smugmug:"
 [[rclone]]
 name = "gdrive"
 remote = "gdrive:"                   # or "gdrive:Photos" to narrow it
+extra_args = ["--drive-skip-shortcuts"]  # shortcuts would index the same files twice; no exclude here (keeps ListR)
 
 [[rclone]]
 name = "onedrive"
-remote = "onedrive:Pictures"
+remote = "onedrive:"
+exclude = ["/Personal Vault/**"]     # this listing only
 ```
 
 Listing a remote uses the hashes the provider stores and downloads nothing. A spinning USB disk read through WSL is the slow part: time one subfolder before adding more.
@@ -74,6 +76,8 @@ wupdedup apply plan.json         # safety check report only: no --yes, nothing c
 wupdedup dedupe --show-only      # also lists the same file found in several sources
 ```
 
+**Incomplete or shrinking listings.** A scan removes index rows only after a complete listing. A listing that logged any ERROR line counts as incomplete even when rclone exits 0 (Drive can lose an error, rclone issue #10791): its rows are kept and the scan stops with the first errors. A complete listing of a remote that would remove more than 10% of its rows (at least 100) also keeps them and stops; if the files really are gone (after `apply --yes`, or a new `exclude`), run `wupdedup scan --accept-removals`.
+
 Review `plan.json`: `groups` are identical files (same size and digest), `review` lists same-moment shots and look-alike images to check by eye. `apply` without `--yes` prints one "Refusing ... read-only" line per action on a read-only remote and writes no journal; redirect it to a file for large plans.
 
 Quick summaries of a plan:
@@ -87,6 +91,8 @@ jq -r '[.groups[].actions[].file.path | split(":")[1] | split("/")[0]] | group_b
 First real run (SmugMug only, 2026-12-30): `scan` listed 90,538 files in 3 minutes (index 27 MB, nothing downloaded); the plan has 15,224 groups with 16,798 delete actions worth about 71 GB, 12,490 of them under `Backups/`. `review` is empty because remotes get no EXIF or look-alike data unless `phash = true`.
 
 OneDrive (whole personal drive, Personal Vault excluded, 2026-12-30): 7,960 files, 511 GB listed in under a minute; 428 GB of it is 1,107 mp4 videos, photos are only 1,145 jpg (0.4 GB). OneDrive provides only `quickxor` digests, so its files cannot yet match SmugMug's MD5s (plan task P17).
+
+All three remotes in one `scan` (2026-12-30, per-source `exclude`/`extra_args`, no global `RCLONE_EXCLUDE`): 8.6 minutes in total. Google Drive came through one ListR listing in 6 minutes: 238,595 files indexed, plus 19,265 objects of unknown size (Google Docs, Sheets and Slides, which have no file to hash) skipped. No ERROR lines; 5 rows of files deleted since the last scan were removed.
 
 ## Known limits (tracked in plan 002)
 

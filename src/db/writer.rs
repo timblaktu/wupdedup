@@ -20,6 +20,58 @@ pub struct ScanSummary {
     pub pruned: usize,
 }
 
+/// A limit on how many rows one scan may prune: more than `max_ratio` of
+/// the rows under the root (the rows the scan saw plus the ones it would
+/// prune) and at least `min_rows` of them. A listing that came back short
+/// without an error (rclone issue #10791) would otherwise remove the rows
+/// of files that still exist.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PruneLimit {
+    pub max_ratio: f64,
+    pub min_rows: usize,
+}
+
+impl Default for PruneLimit {
+    /// More than 10% and at least 100 rows.
+    fn default() -> Self {
+        Self {
+            max_ratio: 0.10,
+            min_rows: 100,
+        }
+    }
+}
+
+impl PruneLimit {
+    fn exceeded(&self, stale: usize, seen: usize) -> bool {
+        stale >= self.min_rows && stale as f64 > self.max_ratio * (stale + seen) as f64
+    }
+}
+
+/// A scan [`ScanWriter::finish_limited`] held back: its rows are written,
+/// nothing was pruned, and the scan is marked aborted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PruneHeld {
+    /// Rows the scan wrote.
+    pub written: usize,
+    /// Rows under the root it did not see.
+    pub stale: usize,
+}
+
+impl std::fmt::Display for PruneHeld {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "the listing has {} files but {} indexed files under the root were not in it; \
+             a listing can come back short without an error (rclone issue #10791), so nothing \
+             was removed. If those files really are gone (deleted by `apply`, moved, or newly \
+             excluded), rescan with `wupdedup scan --accept-removals`",
+            self.written, self.stale
+        )
+    }
+}
+
+impl std::error::Error for PruneHeld {}
+
 /// Writer for one scan. Rows are buffered and committed in one transaction
 /// per batch, not one fsync per file. Dropping the writer without `finish`
 /// marks the scan aborted and prunes nothing.
@@ -101,7 +153,14 @@ impl ScanWriter {
 
     /// Commit the rest, remove rows under the root that this scan did not
     /// see, and mark the scan complete, all in one transaction.
-    pub fn finish(mut self) -> Result<ScanSummary> {
+    pub fn finish(self) -> Result<ScanSummary> {
+        self.finish_limited(None)
+    }
+
+    /// [`ScanWriter::finish`], unless the prune would exceed `limit`: then
+    /// the rows are committed, nothing is pruned, the scan is marked
+    /// aborted, and the error is a [`PruneHeld`].
+    pub fn finish_limited(mut self, limit: Option<PruneLimit>) -> Result<ScanSummary> {
         let mut conn = lock(&self.conn)?;
         let tx = conn.transaction()?;
         for row in &self.pending {
@@ -109,26 +168,55 @@ impl ScanWriter {
         }
         let written = self.written + self.pending.len();
 
-        let pruned = match &self.root {
-            None => tx.execute(
-                "DELETE FROM files WHERE source_id = ?1 AND seen_scan < ?2",
-                params![self.source_id, self.scan_id],
-            )?,
+        // The rows under the root this scan did not see: all of the source's
+        // without a root; with one, the root itself and [root/, root0), the
+        // byte range of paths starting with "root/" ('0' follows '/').
+        let (stale_where, bounds) = match &self.root {
+            None => ("source_id = ?1 AND seen_scan < ?2", None),
             Some(root) => {
-                // Rows at the root itself or below it: [root/, root0) is the
-                // byte range of paths starting with "root/" ('0' follows '/').
                 let mut lower = root.clone();
                 if lower.last() != Some(&b'/') {
                     lower.push(b'/');
                 }
                 let mut upper = lower.clone();
                 *upper.last_mut().expect("non-empty") = b'/' + 1;
-                tx.execute(
-                    "DELETE FROM files WHERE source_id = ?1 AND seen_scan < ?2 \
+                (
+                    "source_id = ?1 AND seen_scan < ?2 \
                      AND (path = ?3 OR (path >= ?4 AND path < ?5))",
-                    params![self.source_id, self.scan_id, root, lower, upper],
-                )?
+                    Some((root.clone(), lower, upper)),
+                )
             }
+        };
+        let run = |sql: &str| -> rusqlite::Result<usize> {
+            match &bounds {
+                None => tx.query_row(sql, params![self.source_id, self.scan_id], |r| {
+                    r.get::<_, i64>(0).map(|n| n as usize)
+                }),
+                Some((root, lower, upper)) => tx.query_row(
+                    sql,
+                    params![self.source_id, self.scan_id, root, lower, upper],
+                    |r| r.get::<_, i64>(0).map(|n| n as usize),
+                ),
+            }
+        };
+        if let Some(limit) = limit {
+            let stale = run(&format!("SELECT count(*) FROM files WHERE {stale_where}"))?;
+            if limit.exceeded(stale, written) {
+                tx.commit()?;
+                drop(conn);
+                self.written = written;
+                self.pending.clear();
+                // Drop marks the scan aborted.
+                return Err(PruneHeld { written, stale }.into());
+            }
+        }
+        let delete = format!("DELETE FROM files WHERE {stale_where}");
+        let pruned = match &bounds {
+            None => tx.execute(&delete, params![self.source_id, self.scan_id])?,
+            Some((root, lower, upper)) => tx.execute(
+                &delete,
+                params![self.source_id, self.scan_id, root, lower, upper],
+            )?,
         };
 
         tx.execute(
