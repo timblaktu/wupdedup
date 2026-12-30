@@ -33,7 +33,20 @@
         # rclone owns all cloud access (plan 002 D4): RcloneSource runs this
         # binary. It is put on the installed program's PATH, in the devShell
         # and in the test check (tests/rclone_test.rs runs it over temp dirs).
-        rclone = pkgs.rclone;
+        #
+        # WORKAROUND: rclone has no SmugMug backend upstream yet. Patch in
+        # https://github.com/rclone/rclone/pull/9963 (0001, the PR's backend/
+        # diff against its merge-base) plus our `permissions` option (0002,
+        # lets a remote authorize with Read only; to be offered upstream).
+        # Both apply to nixpkgs rclone 1.76.1 and add no Go dependencies, so
+        # vendorHash is unchanged. Remove when a released rclone ships the
+        # smugmug backend with a permissions option: drop the overrideAttrs.
+        rclone = pkgs.rclone.overrideAttrs (old: {
+          patches = (old.patches or [ ]) ++ [
+            ./nix/rclone/0001-smugmug-backend-pr9963.patch
+            ./nix/rclone/0002-smugmug-permissions-option.patch
+          ];
+        });
 
         # WORKAROUND: since Rust 1.90, x86_64-unknown-linux-gnu links with the
         # bundled rust-lld by default. That bypasses the Nix ld-wrapper, so
