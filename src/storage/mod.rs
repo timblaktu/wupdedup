@@ -25,7 +25,7 @@ pub mod rclone;
 pub mod scan;
 
 pub use hash::{HashKind, Hashes};
-pub use scan::{ScanReport, scan_source};
+pub use scan::{ScanOptions, ScanReport, scan_source, scan_source_with};
 
 /// Where a copy of a file came from.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -195,6 +195,14 @@ pub trait Source: Send + Sync {
     /// cheap (local trees, local zips); remotes opt in per config, since
     /// every new image is downloaded once.
     fn phash_images(&self) -> bool {
+        false
+    }
+
+    /// Whether a complete listing may still have come back short without an
+    /// error (cloud listings, rclone issue #10791). Then a scan that would
+    /// prune many rows keeps them instead ([`crate::storage::ScanOptions`]).
+    /// False for local trees and zips, whose listings fail loudly.
+    fn guard_prune(&self) -> bool {
         false
     }
 

@@ -46,6 +46,14 @@ enum Commands {
         /// Scan local filesystem
         #[arg(long)]
         local: Option<String>,
+
+        /// Remove index entries a complete listing no longer contains, even
+        /// many of them. Without it, an rclone source keeps its entries when
+        /// more than 10% (and at least 100) would go: a cloud listing can
+        /// come back short without an error. Use it after `apply` deleted
+        /// files, or after adding an `exclude`.
+        #[arg(long)]
+        accept_removals: bool,
     },
 
     /// Find and optionally remove duplicate files
@@ -142,7 +150,10 @@ async fn main() -> Result<()> {
     // Handle CLI commands
     if let Some(command) = cli.command {
         match command {
-            Commands::Scan { local } => {
+            Commands::Scan {
+                local,
+                accept_removals,
+            } => {
                 // Override config with command-specific options
                 if let Some(path) = local {
                     config.local = Some(config::LocalConfig {
@@ -150,7 +161,7 @@ async fn main() -> Result<()> {
                     });
                 }
 
-                run_scan(&config).await?;
+                run_scan(&config, storage::ScanOptions { accept_removals }).await?;
             }
             Commands::Dedupe {
                 show_only,
@@ -177,14 +188,14 @@ async fn main() -> Result<()> {
         }
     } else {
         // Default behavior: scan the configured sources
-        run_scan(&config).await?;
+        run_scan(&config, storage::ScanOptions::default()).await?;
     }
 
     debug!("wupdedup exiting");
     Ok(())
 }
 
-async fn run_scan(config: &config::Config) -> Result<()> {
+async fn run_scan(config: &config::Config, options: storage::ScanOptions) -> Result<()> {
     info!("Starting scan operation");
 
     // Initialize profiler if enabled
@@ -196,7 +207,7 @@ async fn run_scan(config: &config::Config) -> Result<()> {
 
     // Each source only lists; the scan loop writes its entries to the index.
     for source in &sources {
-        let report = storage::scan_source(source.as_ref(), &db).await?;
+        let report = storage::scan_source_with(source.as_ref(), &db, options).await?;
         info!(
             "Scan complete for {}: {} files indexed, {} stale entries removed, \
              {} image hashes computed, {} reused",

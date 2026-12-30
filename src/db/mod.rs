@@ -28,7 +28,7 @@ mod tests;
 
 pub use phash::{PhashCandidate, PhashOutcome, PhashRecord, PhashedFile};
 pub use query::{CapturedFile, CrossSourceGroup, DuplicateGroup, PREFERRED_ALGOS, SourcedRow};
-pub use writer::{ScanSummary, ScanWriter};
+pub use writer::{PruneHeld, PruneLimit, ScanSummary, ScanWriter};
 
 /// `PRAGMA application_id` of a wupdedup index: ASCII "wupd".
 pub const APPLICATION_ID: i32 = 0x7775_7064;

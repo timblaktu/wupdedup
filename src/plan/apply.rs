@@ -629,6 +629,8 @@ mod tests {
             config_file: None,
             read_write: false,
             phash: false,
+            exclude: vec![],
+            extra_args: vec![],
         }];
         for (remotes, expect) in [
             (Remotes::none(), "no [[rclone]] remote named 'pics'"),

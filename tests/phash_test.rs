@@ -417,6 +417,8 @@ async fn test_rclone_images_only_with_opt_in_and_once() -> Result<()> {
         config_file: Some(rclone_conf.clone()),
         read_write: false,
         phash,
+        exclude: vec![],
+        extra_args: vec![],
     };
     let db = lib.open()?;
 

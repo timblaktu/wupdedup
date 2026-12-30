@@ -63,11 +63,121 @@ const STDERR_TAIL: usize = 20;
 /// grouping matches on `(size, md5)`.
 const PREFERRED_HASHES: [&str; 3] = ["md5", "sha1", "sha256"];
 
-/// How to run rclone: the binary and the config file.
+/// rclone flags refused in `extra_args`: filters change what a listing
+/// returns, so a scan would prune files that still exist (`--max-age`) and
+/// `rclone delete --files-from-raw` would mix rules; excludes go in
+/// `exclude`, which only the listing gets. Log flags would hide the ERROR
+/// lines the completeness guard reads. `--config` has its own key.
+const REFUSED_FLAGS: [&str; 26] = [
+    "--include",
+    "--include-from",
+    "--exclude",
+    "--exclude-from",
+    "--exclude-if-present",
+    "--filter",
+    "--filter-from",
+    "--files-from",
+    "--files-from-raw",
+    "--min-size",
+    "--max-size",
+    "--min-age",
+    "--max-age",
+    "--max-depth",
+    "--hash-filter",
+    "--metadata-include",
+    "--metadata-include-from",
+    "--metadata-exclude",
+    "--metadata-exclude-from",
+    "--metadata-filter",
+    "--metadata-filter-from",
+    "--quiet",
+    "--log-level",
+    "--log-file",
+    "--syslog",
+    "--config",
+];
+
+/// rclone environment variables refused for the same reasons: an
+/// `RCLONE_<FLAG>` variable applies to every rclone process, of every
+/// source. A directory exclude there also turns off Drive's fast ListR
+/// listing (about 7x slower, docs/rclone-listing-research-2026.md).
+const REFUSED_ENV: [&str; 19] = [
+    "RCLONE_INCLUDE",
+    "RCLONE_INCLUDE_FROM",
+    "RCLONE_EXCLUDE",
+    "RCLONE_EXCLUDE_FROM",
+    "RCLONE_EXCLUDE_IF_PRESENT",
+    "RCLONE_FILTER",
+    "RCLONE_FILTER_FROM",
+    "RCLONE_FILES_FROM",
+    "RCLONE_FILES_FROM_RAW",
+    "RCLONE_MIN_SIZE",
+    "RCLONE_MAX_SIZE",
+    "RCLONE_MIN_AGE",
+    "RCLONE_MAX_AGE",
+    "RCLONE_MAX_DEPTH",
+    "RCLONE_HASH_FILTER",
+    "RCLONE_QUIET",
+    "RCLONE_LOG_FILE",
+    "RCLONE_SYSLOG",
+    "RCLONE_LOG_LEVEL",
+];
+
+/// Refuse `extra_args` that [`REFUSED_FLAGS`] names (as `--flag`,
+/// `--flag=value`, or a short `-q` cluster).
+fn check_extra_args(args: &[String]) -> Result<()> {
+    for arg in args {
+        let name = arg.split('=').next().unwrap_or(arg);
+        let short_quiet = arg.starts_with('-') && !arg.starts_with("--") && arg[1..].contains('q');
+        if REFUSED_FLAGS.contains(&name) || short_quiet {
+            bail!(
+                "extra_args may not contain {arg}: filters belong in `exclude` (listing \
+                 only), and log flags would hide the errors that mark a listing incomplete"
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Refuse a set [`REFUSED_ENV`] variable (`get` reads the environment).
+/// `RCLONE_LOG_LEVEL` is allowed at levels that still print ERROR lines.
+fn check_env(get: impl Fn(&str) -> Option<String>) -> Result<()> {
+    for var in REFUSED_ENV {
+        let Some(value) = get(var).filter(|v| !v.is_empty()) else {
+            continue;
+        };
+        if var == "RCLONE_LOG_LEVEL"
+            && ["DEBUG", "INFO", "NOTICE", "ERROR"].contains(&value.to_ascii_uppercase().as_str())
+        {
+            continue;
+        }
+        bail!(
+            "{var}={value} is set: it applies to every rclone process of every source. Unset \
+             it and put excludes in the source's `exclude = [...]` ([[rclone]] in the config, \
+             see docs/DRY-RUN.md)"
+        );
+    }
+    Ok(())
+}
+
+/// Whether one rclone stderr line is an error: the text log (`... ERROR :
+/// path: msg`) or the JSON log (`"level":"error"`). rclone can log listing
+/// errors and still exit 0 (rclone issue #10791), so these mark a listing
+/// incomplete.
+fn is_error_line(line: &str) -> bool {
+    line.contains("ERROR : ")
+        || line.contains("CRITICAL: ")
+        || line.contains(r#""level":"error""#)
+        || line.contains(r#""level":"critical""#)
+}
+
+/// How to run rclone: the binary, the config file, and extra flags for
+/// every call (a source's `extra_args`).
 #[derive(Debug, Clone)]
 pub struct Rclone {
     bin: PathBuf,
     config_file: Option<PathBuf>,
+    extra_args: Vec<String>,
 }
 
 impl Rclone {
@@ -84,9 +194,11 @@ impl Rclone {
 
     /// [`Rclone::new`] with an explicit binary.
     pub fn with_bin(bin: impl Into<PathBuf>, config_file: Option<PathBuf>) -> Result<Self> {
+        check_env(|v| std::env::var(v).ok())?;
         let rclone = Self {
             bin: bin.into(),
             config_file,
+            extra_args: Vec::new(),
         };
         let version = rclone.version()?;
         if version < MIN_VERSION {
@@ -108,13 +220,24 @@ impl Rclone {
         Ok(rclone)
     }
 
-    /// Arguments every invocation gets: never prompt, and the config file.
+    /// Builder: flags added to every rclone call (`--drive-skip-shortcuts`,
+    /// `--checkers 16`, ...). Filter and log flags are refused
+    /// ([`REFUSED_FLAGS`]).
+    pub fn with_extra_args(mut self, extra_args: Vec<String>) -> Result<Self> {
+        check_extra_args(&extra_args)?;
+        self.extra_args = extra_args;
+        Ok(self)
+    }
+
+    /// Arguments every invocation gets: never prompt, the config file, and
+    /// the extra flags.
     fn base_args(&self) -> Vec<OsString> {
         let mut args: Vec<OsString> = vec!["--ask-password=false".into()];
         if let Some(config) = &self.config_file {
             args.push("--config".into());
             args.push(config.into());
         }
+        args.extend(self.extra_args.iter().map(OsString::from));
         args
     }
 
@@ -373,6 +496,8 @@ pub struct RcloneSource {
     provenance: Provenance,
     /// Download new images during scans for their perceptual hash.
     phash: bool,
+    /// rclone `--exclude` patterns for the listing only.
+    exclude: Vec<String>,
 }
 
 /// What [`RcloneSource::stat_many`] found.
@@ -449,6 +574,7 @@ impl RcloneSource {
             read_write: false,
             provenance,
             phash: false,
+            exclude: Vec::new(),
         })
     }
 
@@ -460,7 +586,8 @@ impl RcloneSource {
                 config.remote
             );
         }
-        let rclone = Rclone::new(config.config_file.clone())?;
+        let rclone =
+            Rclone::new(config.config_file.clone())?.with_extra_args(config.extra_args.clone())?;
         let hashes = config
             .hash_types
             .iter()
@@ -469,7 +596,8 @@ impl RcloneSource {
         Ok(
             Self::new(config.name.clone(), &config.remote, hashes, rclone)?
                 .with_read_write(config.read_write)
-                .with_phash(config.phash),
+                .with_phash(config.phash)
+                .with_exclude(config.exclude.clone()),
         )
     }
 
@@ -517,6 +645,16 @@ impl RcloneSource {
     /// any digest are never downloaded for it.
     pub fn with_phash(mut self, phash: bool) -> Self {
         self.phash = phash;
+        self
+    }
+
+    /// Builder: rclone `--exclude` patterns (`/Personal Vault/**`) for this
+    /// source's listing only. Files they match are not indexed, and rows of
+    /// them from earlier scans are pruned like deleted files. A directory
+    /// pattern (`**` or a trailing `/`) turns off rclone's ListR listing for
+    /// this source, which is slow on Drive and costs nothing on OneDrive.
+    pub fn with_exclude(mut self, exclude: Vec<String>) -> Self {
+        self.exclude = exclude;
         self
     }
 
@@ -634,6 +772,10 @@ impl RcloneSource {
                 args.push(h.as_str().to_string());
             }
         }
+        for pattern in &self.exclude {
+            args.push("--exclude".into());
+            args.push(pattern.clone());
+        }
         args.push(self.root.clone());
         args
     }
@@ -700,13 +842,23 @@ impl RcloneSource {
             }
         }
         let status = child.wait().await?;
-        let tail = stderr_task.await.unwrap_or_default();
+        let stderr = stderr_task.await.unwrap_or_default();
         if !status.success() {
             // Non-zero means some directories were not listed: the listing
             // is incomplete, so the scan must not prune.
             bail!(
                 "rclone lsjson {root} failed ({status}) after {listed} entries: {}",
-                tail.join("\n")
+                stderr.tail.join("\n")
+            );
+        }
+        if stderr.errors > 0 {
+            // rclone can drop a listing error and exit 0 (Drive ListR, rclone
+            // issue #10791); an ERROR line means the same as a failure here.
+            bail!(
+                "rclone lsjson {root} exited 0 after {listed} entries but logged {} errors, so \
+                 the listing may be incomplete (rclone issue #10791). First: {}",
+                stderr.errors,
+                stderr.first_errors.join(" | ")
             );
         }
         if unknown_size > 0 {
@@ -726,17 +878,39 @@ impl RcloneSource {
     }
 }
 
-/// The last [`STDERR_TAIL`] lines of a child's stderr.
-async fn read_tail(stderr: impl AsyncRead + Unpin) -> Vec<String> {
+/// Error lines quoted in a guard message.
+const FIRST_ERRORS: usize = 3;
+
+/// What a listing's stderr said.
+#[derive(Debug, Default)]
+struct StderrSummary {
+    /// The last [`STDERR_TAIL`] lines.
+    tail: Vec<String>,
+    /// Lines that are errors ([`is_error_line`]).
+    errors: usize,
+    /// The first [`FIRST_ERRORS`] of them.
+    first_errors: Vec<String>,
+}
+
+/// Read a child's stderr to its end: the tail and the error lines.
+async fn read_tail(stderr: impl AsyncRead + Unpin) -> StderrSummary {
     let mut lines = BufReader::new(stderr).lines();
     let mut tail = std::collections::VecDeque::with_capacity(STDERR_TAIL);
+    let mut summary = StderrSummary::default();
     while let Ok(Some(line)) = lines.next_line().await {
+        if is_error_line(&line) {
+            summary.errors += 1;
+            if summary.first_errors.len() < FIRST_ERRORS {
+                summary.first_errors.push(line.trim().to_string());
+            }
+        }
         if tail.len() == STDERR_TAIL {
             tail.pop_front();
         }
         tail.push_back(line);
     }
-    tail.into()
+    summary.tail = tail.into();
+    summary
 }
 
 #[async_trait]
@@ -824,6 +998,12 @@ impl Source for RcloneSource {
 
     fn phash_images(&self) -> bool {
         self.phash
+    }
+
+    /// Cloud listings can come back short without an error (rclone issue
+    /// #10791), so a scan holds a large prune back.
+    fn guard_prune(&self) -> bool {
+        true
     }
 }
 
@@ -1090,10 +1270,12 @@ mod tests {
             rclone: Rclone {
                 bin: "rclone".into(),
                 config_file: None,
+                extra_args: vec![],
             },
             read_write: false,
             provenance: Provenance::Live,
             phash: false,
+            exclude: vec![],
         };
         assert_eq!(
             src("photos:").relative(b"photos:a/b.jpg").unwrap(),
@@ -1116,6 +1298,163 @@ mod tests {
         let zip = src(":archive:photos:t.zip").with_read_write(true);
         assert!(zip.mutator().is_none() && !zip.caps().can_mutate);
         assert_eq!(zip.kind(), "archive");
+    }
+
+    #[test]
+    fn test_extra_args_refuse_filters_and_log_flags() {
+        let a = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        assert!(check_extra_args(&a(&["--drive-skip-shortcuts", "--checkers", "16"])).is_ok());
+        assert!(check_extra_args(&a(&["-v", "--fast-list"])).is_ok());
+        for bad in [
+            "--exclude",
+            "--max-age=7d",
+            "--files-from-raw",
+            "--log-level",
+            "--log-file=/tmp/x",
+            "-q",
+            "-vq",
+            "--config",
+        ] {
+            let err = check_extra_args(&a(&[bad, "x"])).unwrap_err();
+            assert!(err.to_string().contains(bad), "{bad}: {err}");
+        }
+    }
+
+    #[test]
+    fn test_global_rclone_filter_env_is_refused() {
+        let env = |pairs: &'static [(&'static str, &'static str)]| {
+            move |k: &str| {
+                pairs
+                    .iter()
+                    .find(|(n, _)| *n == k)
+                    .map(|(_, v)| v.to_string())
+            }
+        };
+        assert!(check_env(env(&[])).is_ok());
+        assert!(check_env(env(&[("RCLONE_EXCLUDE", "")])).is_ok());
+        assert!(check_env(env(&[("RCLONE_CHECKERS", "16")])).is_ok());
+        assert!(check_env(env(&[("RCLONE_LOG_LEVEL", "info")])).is_ok());
+        let err = check_env(env(&[("RCLONE_EXCLUDE", "/Personal Vault/**")])).unwrap_err();
+        assert!(err.to_string().contains("exclude = [...]"), "{err}");
+        assert!(check_env(env(&[("RCLONE_MAX_AGE", "7d")])).is_err());
+        assert!(check_env(env(&[("RCLONE_LOG_LEVEL", "CRITICAL")])).is_err());
+        assert!(check_env(env(&[("RCLONE_LOG_FILE", "/tmp/l")])).is_err());
+    }
+
+    #[test]
+    fn test_error_lines_are_recognized() {
+        assert!(is_error_line(
+            "2026/12/30 12:00:00 ERROR : Photos/2019: error listing: googleapi: Error 403"
+        ));
+        assert!(is_error_line(
+            "2026/12/30 12:00:00 ERROR : gdrive: search result INCOMPLETE"
+        ));
+        assert!(is_error_line(
+            r#"{"time":"2026-12-30T12:00:00Z","level":"error","msg":"error listing: x"}"#
+        ));
+        assert!(!is_error_line(
+            "2026/12/30 12:00:00 NOTICE: Photos: Duplicate object found"
+        ));
+        assert!(!is_error_line(
+            "2026/12/30 12:00:00 INFO  : Transferred: 0 B / 0 B, -, 0 B/s, ETA -"
+        ));
+    }
+
+    /// A fake rclone: answers `version`, records its arguments, lists
+    /// `a.jpg`, and for lsjson prints `stderr` and exits with `code`.
+    fn fake_rclone(dir: &Path, stderr: &str, code: i32) -> PathBuf {
+        let bin = dir.join("rclone");
+        let log = dir.join("args.log");
+        std::fs::write(
+            &bin,
+            format!(
+                "#!/bin/sh\n\
+                 printf '%s\\n' \"$*\" >> '{log}'\n\
+                 case \"$*\" in *version*) echo 'rclone v1.76.1'; exit 0;; esac\n\
+                 echo '['\n\
+                 echo '{{\"Path\":\"a.jpg\",\"Size\":3,\"IsDir\":false,\"Hashes\":{{\"md5\":\"ab\"}}}}'\n\
+                 echo ']'\n\
+                 printf '%s\\n' '{stderr}' >&2\n\
+                 exit {code}\n",
+                log = log.display()
+            ),
+        )
+        .unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        bin
+    }
+
+    fn fake_source(bin: &Path) -> RcloneSource {
+        let rclone = Rclone::with_bin(bin, None)
+            .unwrap()
+            .with_extra_args(vec!["--drive-skip-shortcuts".into()])
+            .unwrap();
+        RcloneSource::new("gdrive", "gdrive:Photos", vec![HashKind::Md5], rclone)
+            .unwrap()
+            .with_exclude(vec!["/Personal Vault/**".into()])
+    }
+
+    /// DoD (P21): exit 0 with an ERROR line is an incomplete listing: the
+    /// rows of the earlier scan stay. The extra flags reach every call,
+    /// the exclude only the listing.
+    #[tokio::test]
+    async fn test_listing_with_logged_error_and_exit_0_prunes_nothing() {
+        use crate::db::DB;
+        use crate::storage::scan_source;
+        let dir = tempfile::tempdir().unwrap();
+        let db = DB::open_in_memory().unwrap();
+        let mut seed = db
+            .source_bucket("gdrive", "rclone")
+            .unwrap()
+            .begin_scan(Some(Path::new("gdrive:Photos")))
+            .unwrap();
+        seed.put(Entry::new("gdrive", "gdrive:Photos/old.jpg", 5).to_row())
+            .unwrap();
+        seed.finish().unwrap();
+
+        let (ok_dir, err_dir) = (dir.path().join("ok"), dir.path().join("err"));
+        std::fs::create_dir(&ok_dir).unwrap();
+        std::fs::create_dir(&err_dir).unwrap();
+        let ok = fake_source(&fake_rclone(&ok_dir, "2026/12/30 NOTICE: fine", 0));
+        let src = fake_source(&fake_rclone(
+            &err_dir,
+            "2026/12/30 12:00:00 ERROR : Photos/2019: error listing: googleapi: Error 500",
+            0,
+        ));
+        let err = scan_source(&src, &db).await.unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("logged 1 errors") && msg.contains("#10791"),
+            "{msg}"
+        );
+        let keys = |db: &DB| -> Vec<String> {
+            let rows = db.bucket("gdrive").unwrap().all().unwrap();
+            rows.iter().map(|r| r.key()).collect()
+        };
+        assert_eq!(keys(&db), ["gdrive:Photos/a.jpg", "gdrive:Photos/old.jpg"]);
+
+        let args = std::fs::read_to_string(err_dir.join("args.log")).unwrap();
+        let lsjson: Vec<&str> = args.lines().filter(|l| l.contains("lsjson")).collect();
+        assert!(!lsjson.is_empty(), "{args}");
+        for line in &lsjson {
+            assert!(
+                line.contains("--drive-skip-shortcuts")
+                    && line.contains("--exclude /Personal Vault/**")
+                    && line.ends_with("gdrive:Photos"),
+                "{line}"
+            );
+        }
+        assert!(
+            args.lines()
+                .filter(|l| l.contains("version"))
+                .all(|l| !l.contains("--exclude")),
+            "{args}"
+        );
+
+        // A clean listing prunes the row it no longer contains.
+        assert_eq!(scan_source(&ok, &db).await.unwrap().pruned, 1);
+        assert_eq!(keys(&db), ["gdrive:Photos/a.jpg"]);
     }
 
     #[test]
@@ -1157,10 +1496,12 @@ mod tests {
             rclone: Rclone {
                 bin: "rclone".into(),
                 config_file: None,
+                extra_args: vec![],
             },
             read_write: false,
             provenance: Provenance::Live,
             phash: false,
+            exclude: vec![],
         };
         assert_eq!(
             src.lsjson_args(),

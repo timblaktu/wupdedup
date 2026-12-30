@@ -107,6 +107,17 @@ pub struct RcloneConfig {
     /// never downloaded for it.
     #[serde(default)]
     pub phash: bool,
+    /// rclone `--exclude` patterns, passed only to this source's listing
+    /// (`["/Personal Vault/**"]` for OneDrive). A directory pattern (`**`
+    /// or a trailing `/`) turns off rclone's fast ListR listing for this
+    /// source: avoid it on Google Drive.
+    #[serde(default)]
+    pub exclude: Vec<String>,
+    /// More rclone flags for every rclone call of this source
+    /// (`["--drive-skip-shortcuts", "--checkers", "16"]`). Filter and log
+    /// flags are refused: use `exclude`.
+    #[serde(default)]
+    pub extra_args: Vec<String>,
 }
 
 /// One zip archive (a Google Takeout part, an exporter's zip). Exactly one
@@ -335,7 +346,8 @@ mod tests {
             dir.path().join("config.toml"),
             "[[rclone]]\nname = \"gdrive\"\nremote = \"gdrive:Photos\"\n\n\
              [[rclone]]\nname = \"nas\"\nremote = \"nas:\"\nhash_types = [\"md5\", \"sha1\"]\n\
-             config_file = \"/etc/rclone.conf\"\nread_write = true\nphash = true\n\n\
+             config_file = \"/etc/rclone.conf\"\nread_write = true\nphash = true\n\
+             exclude = [\"/Personal Vault/**\"]\nextra_args = [\"--checkers\", \"16\"]\n\n\
              [similarity]\nphash_threshold = 5\n",
         )
         .unwrap();
@@ -350,6 +362,8 @@ mod tests {
                     config_file: None,
                     read_write: false,
                     phash: false,
+                    exclude: vec![],
+                    extra_args: vec![],
                 },
                 RcloneConfig {
                     name: "nas".into(),
@@ -358,6 +372,8 @@ mod tests {
                     config_file: Some(PathBuf::from("/etc/rclone.conf")),
                     read_write: true,
                     phash: true,
+                    exclude: vec!["/Personal Vault/**".into()],
+                    extra_args: vec!["--checkers".into(), "16".into()],
                 },
             ]
         );
