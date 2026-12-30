@@ -6,13 +6,21 @@ Run everything from one working directory, e.g. `~/wupdedup-run/`. The index (`w
 
 ## 1. Protect the rclone config
 
-rclone keeps the cloud logins. On a shared or work machine, encrypt its config first:
+rclone keeps the cloud logins. Encrypt its config with a password kept in a password manager, here a Bitwarden item read with `rbw`:
 
 ```bash
-rclone config    # choose "s) Set configuration password"
+rbw generate --no-symbols 40 'rclone config' wupdedup >/dev/null
+export RCLONE_PASSWORD_COMMAND='rbw get "rclone config"'   # rclone splits on spaces and honors only double quotes
+rclone config encryption set --password-command "$RCLONE_PASSWORD_COMMAND"
 ```
 
-rclone then asks for the password on each run (or reads `RCLONE_CONFIG_PASS`).
+Keep `RCLONE_PASSWORD_COMMAND` exported in every shell that runs wupdedup or rclone (rbw must be unlocked); wupdedup's rclone child inherits it.
+
+When creating a remote non-interactively with an API secret (`rclone config create ... api_secret=... --non-interactive`), add `--obscure`: a hex secret otherwise passes rclone's "already obscured" guess, is stored raw, and the SmugMug backend then fails with "api_secret must be stored obscured".
+
+## Disk space
+
+Listing remotes downloads nothing: the index for 90k SmugMug files is about 27 MB. Local and external-disk folders are hashed in place, not copied. Look-alike checks on remotes (`phash = true`) download each image once into memory and keep only the hash. Only copying photos locally needs real space: keep such copies on a Windows drive (`/mnt/c/...`, larger and outside the WSL virtual disk), not in the WSL home.
 
 ## 2. Create the remotes (each login is approved in a browser, the phone works)
 

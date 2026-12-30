@@ -44,7 +44,6 @@ md-5 = "0.11"                     # cloud providers (SmugMug, Drive, S3 ETag) li
 sha1 = "0.11"                     # OneDrive personal, Box, pCloud list SHA-1
 futures-util = { version = "0.3", default-features = false, features = ["std"] }  # Source::list streams
 infer = "0.22"
-reqwest = { version = "0.13", features = ["json"] }  # rustls is the default TLS backend since 0.13
 jiff = { version = "1.1.1", features = ["serde"] }
 # Takeout / exporter zips (ArchiveSource). Pure Rust only: no bzip2, zstd,
 # xz or AES (C or extra crates); deflate via zlib-rs, deflate64 decode.
