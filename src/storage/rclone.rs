@@ -222,7 +222,7 @@ impl Rclone {
 
     /// Builder: flags added to every rclone call (`--drive-skip-shortcuts`,
     /// `--checkers 16`, ...). Filter and log flags are refused
-    /// ([`REFUSED_FLAGS`]).
+    /// (see `REFUSED_FLAGS`).
     pub fn with_extra_args(mut self, extra_args: Vec<String>) -> Result<Self> {
         check_extra_args(&extra_args)?;
         self.extra_args = extra_args;
