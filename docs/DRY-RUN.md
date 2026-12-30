@@ -92,6 +92,8 @@ First real run (SmugMug only, 2026-12-30): `scan` listed 90,538 files in 3 minut
 
 OneDrive (whole personal drive, Personal Vault excluded, 2026-12-30): 7,960 files, 511 GB listed in under a minute; 428 GB of it is 1,107 mp4 videos, photos are only 1,145 jpg (0.4 GB). OneDrive provides only `quickxor` digests, so its files cannot yet match SmugMug's MD5s (plan task P17).
 
+All three remotes in one `scan` (2026-12-30, per-source `exclude`/`extra_args`, no global `RCLONE_EXCLUDE`): 8.6 minutes in total. Google Drive came through one ListR listing in 6 minutes: 238,595 files indexed, plus 19,265 objects of unknown size (Google Docs, Sheets and Slides, which have no file to hash) skipped. No ERROR lines; 5 rows of files deleted since the last scan were removed.
+
 ## Known limits (tracked in plan 002)
 
 - **Copies across sources:** plans only act within one source (in each group the copy whose path sorts first is kept). The same photo on SmugMug and on Drive is listed by `wupdedup dedupe --show-only` under "Same file in several sources", never acted on, and is not in `plan.json` yet.
