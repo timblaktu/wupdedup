@@ -51,6 +51,12 @@ jiff = { version = "1.1.1", features = ["serde"] }
 # EXIF / QuickTime capture metadata (similarity stage 0). Pure Rust.
 nom-exif = "3.8.3"
 zip = { version = "9.10", default-features = false, features = ["deflate-flate2-zlib-rs", "deflate64", "jiff-1"] }
+# Perceptual hash (similarity stage 1). Exact pin: hash values are part of
+# the stored profile (src/similarity/phash.rs PROFILE) and changed between
+# majors before; bump image_hasher and image together and change PROFILE.
+image_hasher = { version = "=4.0.2", default-features = false, features = ["imagers"] }
+# Pure-Rust decoders only: no AVIF (dav1d is C), no HEIC (libheif is C).
+image = { version = "0.25.10", default-features = false, features = ["jpeg", "png", "gif", "webp", "bmp", "tiff"] }
 
 [dev-dependencies]
 tempfile = "3.14"

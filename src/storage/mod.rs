@@ -191,6 +191,15 @@ pub trait Source: Send + Sync {
     /// Read the content of the file at `path` (an `Entry::path`).
     async fn open(&self, path: &[u8]) -> Result<Reader>;
 
+    /// Whether a complete scan reads this source's images (through
+    /// [`Source::open`]) to compute their perceptual hashes
+    /// ([`crate::similarity::hash_source_images`]). True where reading is
+    /// cheap (local trees, local zips); remotes opt in per config, since
+    /// every new image is downloaded once.
+    fn phash_images(&self) -> bool {
+        false
+    }
+
     /// The mutation capability, when this source may be changed (local
     /// trees; remotes the user marked read-write). `caps().can_mutate` is
     /// true exactly when this is Some.
@@ -337,6 +346,7 @@ mod tests {
             }),
             rclone: Vec::new(),
             archive: Vec::new(),
+            similarity: Default::default(),
         }
     }
 

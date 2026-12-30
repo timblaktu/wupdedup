@@ -27,6 +27,7 @@ async fn test_smugmug_mock_scan_integration() -> Result<()> {
         }),
         rclone: Vec::new(),
         archive: Vec::new(),
+        similarity: Default::default(),
     };
 
     // Load sources (should use the mock)

@@ -23,6 +23,33 @@ pub struct Config {
     /// `[[archive]]` table each. Always read-only.
     #[serde(default)]
     pub archive: Vec<ArchiveConfig>,
+    /// Similar-file review (`[similarity]`).
+    #[serde(default)]
+    pub similarity: SimilarityConfig,
+}
+
+/// Settings of the plan's similar-file review (never acted on).
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+pub struct SimilarityConfig {
+    /// Largest Hamming distance (bits of 64) between the perceptual hashes
+    /// of two images listed as similar. Default
+    /// [`crate::similarity::DEFAULT_PHASH_THRESHOLD`]; at most
+    /// [`crate::similarity::MAX_PHASH_THRESHOLD`]; 0 lists only images
+    /// with equal hashes.
+    #[serde(default = "default_phash_threshold")]
+    pub phash_threshold: u32,
+}
+
+fn default_phash_threshold() -> u32 {
+    crate::similarity::DEFAULT_PHASH_THRESHOLD
+}
+
+impl Default for SimilarityConfig {
+    fn default() -> Self {
+        Self {
+            phash_threshold: default_phash_threshold(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
@@ -74,6 +101,13 @@ pub struct RcloneConfig {
     /// false: actions on the remote are refused.
     #[serde(default)]
     pub read_write: bool,
+    /// Download each new image (jpg, png, gif, webp, bmp, tiff) once during
+    /// scans to compute its perceptual hash for similar-image review.
+    /// Default false: remote images are only compared by digest. Costs one
+    /// full download per new content; files listed without a digest are
+    /// never downloaded for it.
+    #[serde(default)]
+    pub phash: bool,
 }
 
 /// One zip archive (a Google Takeout part, an exporter's zip). Exactly one
@@ -210,6 +244,7 @@ impl Default for Config {
             smugmug: None,
             rclone: Vec::new(),
             archive: Vec::new(),
+            similarity: Default::default(),
         }
     }
 }
@@ -326,6 +361,10 @@ mod tests {
         assert!(!config.profile.enabled);
         assert!(config.local.is_none());
         assert!(config.smugmug.is_none());
+        assert_eq!(
+            config.similarity.phash_threshold,
+            crate::similarity::DEFAULT_PHASH_THRESHOLD
+        );
     }
 
     #[test]
@@ -356,7 +395,8 @@ mod tests {
             dir.path().join("config.toml"),
             "[[rclone]]\nname = \"gdrive\"\nremote = \"gdrive:Photos\"\n\n\
              [[rclone]]\nname = \"nas\"\nremote = \"nas:\"\nhash_types = [\"md5\", \"sha1\"]\n\
-             config_file = \"/etc/rclone.conf\"\nread_write = true\n",
+             config_file = \"/etc/rclone.conf\"\nread_write = true\nphash = true\n\n\
+             [similarity]\nphash_threshold = 5\n",
         )
         .unwrap();
         let config = Config::load_from(dir.path(), env(&[])).unwrap();
@@ -369,6 +409,7 @@ mod tests {
                     hash_types: vec![],
                     config_file: None,
                     read_write: false,
+                    phash: false,
                 },
                 RcloneConfig {
                     name: "nas".into(),
@@ -376,9 +417,11 @@ mod tests {
                     hash_types: vec!["md5".into(), "sha1".into()],
                     config_file: Some(PathBuf::from("/etc/rclone.conf")),
                     read_write: true,
+                    phash: true,
                 },
             ]
         );
+        assert_eq!(config.similarity.phash_threshold, 5);
     }
 
     #[test]

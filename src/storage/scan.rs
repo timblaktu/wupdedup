@@ -7,6 +7,7 @@ use tracing::{info, warn};
 
 use super::Source;
 use crate::db::{Bucket, DB};
+use crate::similarity::{PhashReport, hash_source_images};
 
 /// What one scan of one source did.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -15,6 +16,9 @@ pub struct ScanReport {
     pub entries: usize,
     /// Rows under the scan root that the listing no longer contained.
     pub pruned: usize,
+    /// The perceptual-hash pass over the source's images (all zero when the
+    /// source does not opt in, [`Source::phash_images`]).
+    pub images: PhashReport,
 }
 
 /// Refuse a root that is an ancestor or a descendant of a different root
@@ -41,6 +45,10 @@ fn check_overlap(root: &Path, bucket: &Bucket) -> Result<()> {
 /// root that it did not contain are removed. When the listing fails, the
 /// entries already seen stay, nothing is pruned, the scan is recorded as
 /// aborted and the error is returned.
+///
+/// After a complete listing, a source that opts in
+/// ([`Source::phash_images`]) gets its images without a perceptual hash
+/// read and hashed ([`hash_source_images`]); a failed listing skips that.
 pub async fn scan_source(source: &dyn Source, db: &DB) -> Result<ScanReport> {
     let bucket = db.source_bucket(source.name(), source.kind())?;
     let root = source.scan_root();
@@ -100,9 +108,15 @@ pub async fn scan_source(source: &dyn Source, db: &DB) -> Result<ScanReport> {
         );
     }
     info!("Scan of '{}' complete: {} entries", source.name(), entries);
+    let images = if source.phash_images() {
+        hash_source_images(source, db).await?
+    } else {
+        PhashReport::default()
+    };
     Ok(ScanReport {
         entries,
         pruned: summary.pruned,
+        images,
     })
 }
 
