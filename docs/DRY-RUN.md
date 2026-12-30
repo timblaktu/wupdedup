@@ -20,17 +20,21 @@ When creating a remote non-interactively with an API secret (`rclone config crea
 
 ## Disk space
 
-Listing remotes downloads nothing: the index for 90k SmugMug files is about 27 MB. Local and external-disk folders are hashed in place, not copied. Look-alike checks on remotes (`phash = true`) download each image once into memory and keep only the hash. Only copying photos locally needs real space: keep such copies on a Windows drive (`/mnt/c/...`, larger and outside the WSL virtual disk), not in the WSL home.
+Listing remotes downloads nothing: the index for 90k SmugMug files is about 27 MB. Local and external-disk folders are hashed in place, not copied. Look-alike checks on remotes (`phash = true`) download each image once into memory and keep only the hash. Only copying photos locally needs real space: keep such copies on the data disk `/mnt/data/photos/...` (a separate WSL virtual disk on the C: SSD, planned 2026-12-30, not mounted yet), not in the WSL home and not under `/mnt/c` (measured 57-83 MB/s, small-file operations about 15x slower).
 
 ## 2. Create the remotes (each login is approved in a browser, the phone works)
 
 | Remote | `rclone config` answers | What the login can do |
 |---|---|---|
 | `smugmug` | type `smugmug`; `api_key` / `api_secret` from your SmugMug key; `permissions` = `Read`; open the link, approve, paste the six-digit code | see all galleries (Full access), change nothing (Read) |
-| `gdrive` | type `drive`; `scope` = `drive.readonly`; leave client id empty | read files only |
+| `gdrive` | type `drive`; `scope` = `drive.readonly`; `client_id` / `client_secret` from your own Google Cloud OAuth client (Desktop app, Drive API enabled, you as test user): rclone's shared client id gets `Error 403: rate_limit_exceeded` | read files only |
 | `onedrive` | type `onedrive`; advanced: `access_scopes` = `Files.Read Files.Read.All offline_access`; drive type: personal | read files only |
 
 Check each one: `rclone lsf smugmug: --max-depth 1`, same for `gdrive:` and `onedrive:`.
+
+**Approving a localhost login on the phone** (Drive, OneDrive): rclone waits on `http://127.0.0.1:53682/`, which only the laptop can reach. Get the provider's real login link with `curl -s -o /dev/null -w '%{redirect_url}\n' 'http://127.0.0.1:53682/auth?state=...'`, approve it on the phone, then copy the address of the "can't reach localhost" page it lands on (`http://localhost:53682/?code=...&state=...`) and request it on the laptop with `curl -s '<that address>'` within a few minutes. rclone answers "Success!" and stores the token.
+
+**OneDrive Personal Vault**: listing it fails while it is locked (`invalidResourceId: ObjectHandle is Invalid`) and the scan then stops as incomplete. Exclude it: `export RCLONE_EXCLUDE='/Personal Vault/**'` in the shell that runs wupdedup (rclone reads its flags from `RCLONE_*` variables).
 
 SmugMug's support comes from rclone PR #9963 plus a `permissions` patch. The wupdedup Nix package and dev shell put this patched rclone on PATH. Check with `rclone help backend smugmug | grep -i permissions`.
 
@@ -79,6 +83,8 @@ jq -r '[.groups[].actions[].file.path | split(":")[1] | split("/")[0]] | group_b
 ```
 
 First real run (SmugMug only, 2026-12-30): `scan` listed 90,538 files in 3 minutes (index 27 MB, nothing downloaded); the plan has 15,224 groups with 16,798 delete actions worth about 71 GB, 12,490 of them under `Backups/`. `review` is empty because remotes get no EXIF or look-alike data unless `phash = true`.
+
+OneDrive (whole personal drive, Personal Vault excluded, 2026-12-30): 7,960 files, 511 GB listed in under a minute; 428 GB of it is 1,107 mp4 videos, photos are only 1,145 jpg (0.4 GB). OneDrive provides only `quickxor` digests, so its files cannot yet match SmugMug's MD5s (plan task P17).
 
 ## Known limits (tracked in plan 002)
 
