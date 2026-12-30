@@ -1,0 +1,103 @@
+diff --git a/backend/smugmug/smugmug.go b/backend/smugmug/smugmug.go
+index 768567f26..090cee229 100644
+--- a/backend/smugmug/smugmug.go
++++ b/backend/smugmug/smugmug.go
+@@ -260,6 +260,20 @@ func init() {
+ 			Required:   true,
+ 			IsPassword: true,
+ 			Sensitive:  true,
++		}, {
++			Name:    "permissions",
++			Help:    "Permission level to request when authorizing rclone.\n\nSmugMug grants Read, Add or Modify. Use Read for listing and downloading only: the token then cannot change or delete anything. Changing this needs a new authorization (`rclone config reconnect`).",
++			Default: "Modify",
++			Examples: []fs.OptionExample{{
++				Value: "Read",
++				Help:  "List and download only",
++			}, {
++				Value: "Add",
++				Help:  "Read, plus upload new files",
++			}, {
++				Value: "Modify",
++				Help:  "Full read and write, including delete",
++			}},
+ 		}, {
+ 			Name:      configAccessToken,
+ 			Help:      "OAuth access token.\n\nThis is normally set by `rclone config`.",
+@@ -301,6 +315,7 @@ type Options struct {
+ 	APISecret         string               `config:"api_secret"`
+ 	AccessToken       string               `config:"access_token"`
+ 	AccessTokenSecret string               `config:"access_token_secret"`
++	Permissions       string               `config:"permissions"`
+ 	MD5MemoryLimit    fs.SizeSuffix        `config:"md5_memory_limit"`
+ 	Enc               encoder.MultiEncoder `config:"encoding"`
+ }
+@@ -417,7 +432,7 @@ func Config(ctx context.Context, name string, m configmap.Mapper, in fs.ConfigIn
+ 		if err != nil {
+ 			return nil, fmt.Errorf("failed to get SmugMug request token: %w", err)
+ 		}
+-		authURL, err := makeAuthorizeURL(token)
++		authURL, err := makeAuthorizeURL(token, opt.Permissions)
+ 		if err != nil {
+ 			return nil, err
+ 		}
+@@ -2366,7 +2381,17 @@ func oauthRequest(
+ 	return values, nil
+ }
+ 
+-func makeAuthorizeURL(token string) (string, error) {
++// makeAuthorizeURL builds the URL the user opens to authorize rclone,
++// requesting full access (private content visible) at the given
++// permission level. An empty permission means Modify.
++func makeAuthorizeURL(token, permissions string) (string, error) {
++	switch permissions {
++	case "":
++		permissions = "Modify"
++	case "Read", "Add", "Modify":
++	default:
++		return "", fmt.Errorf("invalid permissions %q: want Read, Add or Modify", permissions)
++	}
+ 	u, err := url.Parse(authorizeURL)
+ 	if err != nil {
+ 		return "", err
+@@ -2374,7 +2399,7 @@ func makeAuthorizeURL(token string) (string, error) {
+ 	q := u.Query()
+ 	q.Set("oauth_token", token)
+ 	q.Set("Access", "Full")
+-	q.Set("Permissions", "Modify")
++	q.Set("Permissions", permissions)
+ 	u.RawQuery = q.Encode()
+ 	return u.String(), nil
+ }
+diff --git a/backend/smugmug/smugmug_internal_test.go b/backend/smugmug/smugmug_internal_test.go
+index 59ee8ce9d..51a1885f8 100644
+--- a/backend/smugmug/smugmug_internal_test.go
++++ b/backend/smugmug/smugmug_internal_test.go
+@@ -1561,3 +1561,28 @@ func TestApplyMetadataPatch(t *testing.T) {
+ 		t.Fatalf("altitude = %v, want 12.5", o.altitude)
+ 	}
+ }
++
++func TestMakeAuthorizeURLPermissions(t *testing.T) {
++	for _, tc := range []struct{ in, want string }{
++		{"", "Modify"},
++		{"Read", "Read"},
++		{"Add", "Add"},
++		{"Modify", "Modify"},
++	} {
++		got, err := makeAuthorizeURL("tok", tc.in)
++		if err != nil {
++			t.Fatalf("permissions %q: %v", tc.in, err)
++		}
++		u, err := url.Parse(got)
++		if err != nil {
++			t.Fatal(err)
++		}
++		q := u.Query()
++		if q.Get("Permissions") != tc.want || q.Get("Access") != "Full" || q.Get("oauth_token") != "tok" {
++			t.Fatalf("permissions %q: got query %v", tc.in, q)
++		}
++	}
++	if _, err := makeAuthorizeURL("tok", "read"); err == nil {
++		t.Fatal("lowercase permissions accepted, want error")
++	}
++}

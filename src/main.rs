@@ -2,7 +2,7 @@ use anyhow::{Context, Result};
 use clap::{Parser, Subcommand, ValueEnum};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use tracing::{debug, error, info};
+use tracing::{debug, info};
 use wupdedup::journal::Journal;
 use wupdedup::plan::apply::{Applier, Remotes};
 use wupdedup::storage::local::LocalFs;
@@ -46,10 +46,6 @@ enum Commands {
         /// Scan local filesystem
         #[arg(long)]
         local: Option<String>,
-
-        /// Scan SmugMug (requires API credentials)
-        #[arg(long)]
-        smugmug: bool,
     },
 
     /// Find and optionally remove duplicate files
@@ -146,17 +142,12 @@ async fn main() -> Result<()> {
     // Handle CLI commands
     if let Some(command) = cli.command {
         match command {
-            Commands::Scan { local, smugmug } => {
+            Commands::Scan { local } => {
                 // Override config with command-specific options
                 if let Some(path) = local {
                     config.local = Some(config::LocalConfig {
                         root_path: path.into(),
                     });
-                }
-
-                if smugmug && config.smugmug.is_none() {
-                    error!("SmugMug credentials not configured");
-                    return Ok(());
                 }
 
                 run_scan(&config).await?;

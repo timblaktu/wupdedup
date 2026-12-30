@@ -15,7 +15,6 @@ pub struct Config {
     pub journal_file: Option<String>,
     pub profile: ProfileConfig,
     pub local: Option<LocalConfig>,
-    pub smugmug: Option<SmugMugConfig>,
     /// rclone remotes to scan, one `[[rclone]]` table each.
     #[serde(default)]
     pub rclone: Vec<RcloneConfig>,
@@ -141,39 +140,6 @@ pub struct ArchiveConfig {
     pub config_file: Option<PathBuf>,
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
-pub struct SmugMugConfig {
-    pub api_key: String,
-    pub api_secret: String,
-    pub access_token: String,
-    pub access_token_secret: String,
-    #[serde(default)]
-    pub user_nickname: Option<String>, // Optional: If not provided, will fetch authenticated user
-    #[serde(default)]
-    pub mock_mode: bool, // Use mock data instead of real API (for testing)
-}
-
-impl SmugMugConfig {
-    pub fn specified(&self) -> bool {
-        !self.api_key.is_empty()
-    }
-
-    pub fn valid(&self) -> Result<bool> {
-        // In mock mode, we don't need real credentials
-        if self.mock_mode {
-            return Ok(true);
-        }
-
-        if self.api_key.is_empty() || self.api_secret.is_empty() {
-            anyhow::bail!("SmugMug API key and secret are required");
-        }
-        if self.access_token.is_empty() || self.access_token_secret.is_empty() {
-            anyhow::bail!("SmugMug access tokens are required");
-        }
-        Ok(true)
-    }
-}
-
 /// Index file used when neither the CLI, the environment nor a config
 /// file names one.
 pub const DEFAULT_DB_FILE: &str = "wupdedup.db";
@@ -198,8 +164,7 @@ impl Config {
     ///
     /// Environment keys use `_` after the prefix and `__` between nesting
     /// levels: `WUPDEDUP_DB_FILE` -> `db_file`,
-    /// `WUPDEDUP_LOCAL__ROOT_PATH` -> `local.root_path`,
-    /// `WUPDEDUP_SMUGMUG__API_KEY` -> `smugmug.api_key`.
+    /// `WUPDEDUP_LOCAL__ROOT_PATH` -> `local.root_path`.
     pub fn load() -> Result<Self> {
         if Path::new(".env").exists() {
             dotenvy::dotenv().ok();
@@ -226,7 +191,15 @@ impl Config {
                     .source(env),
             );
 
-        let settings: Config = builder.build()?.try_deserialize()?;
+        let built = builder.build()?;
+        if built.get::<config::Value>("smugmug").is_ok() {
+            anyhow::bail!(
+                "a [smugmug] section (or WUPDEDUP_SMUGMUG__* variable) is set, but the built-in \
+                 SmugMug client was removed: SmugMug is now an rclone remote. Remove it and add \
+                 [[rclone]] name = \"smugmug\" remote = \"smugmug:\" (see docs/DRY-RUN.md)"
+            );
+        }
+        let settings: Config = built.try_deserialize()?;
 
         debug!("Configuration loaded: {:?}", settings);
         Ok(settings)
@@ -241,7 +214,6 @@ impl Default for Config {
             journal_file: None,
             profile: ProfileConfig::default(),
             local: None,
-            smugmug: None,
             rclone: Vec::new(),
             archive: Vec::new(),
             similarity: Default::default(),
@@ -261,7 +233,6 @@ mod tests {
         assert_eq!(config.db_file, DEFAULT_DB_FILE);
         assert!(!config.profile.enabled);
         assert!(config.local.is_none());
-        assert!(config.smugmug.is_none());
         assert!(config.rclone.is_empty());
         assert_eq!(
             config.journal_path(),
@@ -313,36 +284,6 @@ mod tests {
         assert!(file_config.valid().is_err());
     }
 
-    #[test]
-    fn test_smugmug_config_validation() {
-        let valid_config = SmugMugConfig {
-            api_key: "test_key".to_string(),
-            api_secret: "test_secret".to_string(),
-            access_token: "test_token".to_string(),
-            access_token_secret: "test_token_secret".to_string(),
-            user_nickname: Some("test_user".to_string()),
-            mock_mode: false,
-        };
-
-        assert!(valid_config.specified());
-        assert!(valid_config.valid().unwrap());
-
-        // Test with empty API key
-        let invalid_config = SmugMugConfig {
-            api_key: "".to_string(),
-            ..valid_config.clone()
-        };
-        assert!(!invalid_config.specified());
-        assert!(invalid_config.valid().is_err());
-
-        // Test with empty access token
-        let invalid_config2 = SmugMugConfig {
-            access_token: "".to_string(),
-            ..valid_config.clone()
-        };
-        assert!(invalid_config2.valid().is_err());
-    }
-
     fn env(pairs: &[(&str, &str)]) -> Option<Map<String, String>> {
         Some(
             pairs
@@ -360,7 +301,6 @@ mod tests {
         assert_eq!(config.db_file, DEFAULT_DB_FILE);
         assert!(!config.profile.enabled);
         assert!(config.local.is_none());
-        assert!(config.smugmug.is_none());
         assert_eq!(
             config.similarity.phash_threshold,
             crate::similarity::DEFAULT_PHASH_THRESHOLD
@@ -474,10 +414,6 @@ mod tests {
                 ("WUPDEDUP_DB_FILE", "from-env.db"),
                 ("WUPDEDUP_PROFILE__ENABLED", "true"),
                 ("WUPDEDUP_LOCAL__ROOT_PATH", "/photos"),
-                ("WUPDEDUP_SMUGMUG__API_KEY", "key"),
-                ("WUPDEDUP_SMUGMUG__API_SECRET", "secret"),
-                ("WUPDEDUP_SMUGMUG__ACCESS_TOKEN", "token"),
-                ("WUPDEDUP_SMUGMUG__ACCESS_TOKEN_SECRET", "token-secret"),
                 ("OTHER_DB_FILE", "ignored.db"),
             ]),
         )
@@ -487,11 +423,22 @@ mod tests {
         assert_eq!(config.db_file, "from-env.db");
         assert!(config.profile.enabled);
         assert_eq!(config.local.unwrap().root_path, PathBuf::from("/photos"));
-        let smugmug = config.smugmug.unwrap();
-        assert_eq!(smugmug.api_key, "key");
-        assert_eq!(smugmug.api_secret, "secret");
-        assert_eq!(smugmug.access_token, "token");
-        assert_eq!(smugmug.access_token_secret, "token-secret");
-        assert!(!smugmug.mock_mode);
+    }
+
+    #[test]
+    fn test_removed_smugmug_section_is_refused() {
+        let dir = TempDir::new().unwrap();
+        std::fs::write(
+            dir.path().join("config.toml"),
+            "[smugmug]\napi_key = \"k\"\n",
+        )
+        .unwrap();
+        let err = Config::load_from(dir.path(), env(&[])).unwrap_err();
+        assert!(err.to_string().contains("[[rclone]]"), "{err}");
+
+        let dir = TempDir::new().unwrap();
+        let err =
+            Config::load_from(dir.path(), env(&[("WUPDEDUP_SMUGMUG__API_KEY", "k")])).unwrap_err();
+        assert!(err.to_string().contains("rclone remote"), "{err}");
     }
 }

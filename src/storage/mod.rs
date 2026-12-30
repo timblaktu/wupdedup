@@ -23,8 +23,6 @@ pub mod hash;
 pub mod local;
 pub mod rclone;
 pub mod scan;
-pub mod smugmug;
-pub mod smugmug_mock;
 
 pub use hash::{HashKind, Hashes};
 pub use scan::{ScanReport, scan_source};
@@ -242,23 +240,6 @@ pub fn load_sources(config: &Config) -> Result<Vec<Box<dyn Source>>> {
         debug!("Loaded LocalSource");
     }
 
-    if let Some(smugmug_config) = &config.smugmug
-        && smugmug_config.specified()
-        && smugmug_config.valid()?
-    {
-        if smugmug_config.mock_mode {
-            info!("Using MOCK SmugMug source (no real API calls)");
-            sources.push(Box::new(smugmug_mock::MockSmugMugSource::new(
-                smugmug_config.clone(),
-            )?));
-        } else {
-            sources.push(Box::new(smugmug::SmugMugSource::new(
-                smugmug_config.clone(),
-            )?));
-        }
-        debug!("Loaded SmugMugSource (mock: {})", smugmug_config.mock_mode);
-    }
-
     for rclone_config in &config.rclone {
         let source = rclone::RcloneSource::from_config(rclone_config).with_context(|| {
             format!(
@@ -325,25 +306,17 @@ fn load_archive(config: &ArchiveConfig) -> Result<Box<dyn Source>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{LocalConfig, SmugMugConfig};
+    use crate::config::LocalConfig;
     use std::path::PathBuf;
     use tempfile::TempDir;
 
-    fn config(local: Option<PathBuf>, smugmug: bool) -> Config {
+    fn config(local: Option<PathBuf>) -> Config {
         Config {
             log_level: "info".to_string(),
             db_file: "test.db".to_string(),
             journal_file: None,
             profile: Default::default(),
             local: local.map(|root_path| LocalConfig { root_path }),
-            smugmug: smugmug.then(|| SmugMugConfig {
-                api_key: "test_key".to_string(),
-                api_secret: "test_secret".to_string(),
-                access_token: "test_token".to_string(),
-                access_token_secret: "test_token_secret".to_string(),
-                user_nickname: Some("test_user".to_string()),
-                mock_mode: false,
-            }),
             rclone: Vec::new(),
             archive: Vec::new(),
             similarity: Default::default(),
@@ -357,36 +330,21 @@ mod tests {
     #[test]
     fn test_load_sources_with_local() {
         let temp_dir = TempDir::new().unwrap();
-        let sources = load_sources(&config(Some(temp_dir.path().into()), false)).unwrap();
+        let sources = load_sources(&config(Some(temp_dir.path().into()))).unwrap();
         assert_eq!(names(&sources), vec!["local"]);
         assert_eq!(sources[0].kind(), "local");
         assert!(sources[0].caps().local_paths);
     }
 
     #[test]
-    fn test_load_sources_with_smugmug() {
-        let sources = load_sources(&config(None, true)).unwrap();
-        assert_eq!(names(&sources), vec!["smugmug"]);
-        assert!(!sources[0].caps().local_paths);
-        assert!(sources[0].mutator().is_none());
-    }
-
-    #[test]
-    fn test_load_sources_with_both() {
-        let temp_dir = TempDir::new().unwrap();
-        let sources = load_sources(&config(Some(temp_dir.path().into()), true)).unwrap();
-        assert_eq!(names(&sources), vec!["local", "smugmug"]);
-    }
-
-    #[test]
     fn test_load_sources_with_none_fails() {
-        let err = load_sources(&config(None, false)).err().unwrap();
+        let err = load_sources(&config(None)).err().unwrap();
         assert!(err.to_string().contains("No sources"), "{err}");
     }
 
     #[test]
     fn test_load_sources_with_invalid_local() {
-        assert!(load_sources(&config(Some("/nonexistent/path".into()), false)).is_err());
+        assert!(load_sources(&config(Some("/nonexistent/path".into()))).is_err());
     }
 
     #[test]

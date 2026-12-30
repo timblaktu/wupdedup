@@ -2,7 +2,7 @@
 
 A command-line tool that indexes files and finds and removes exact duplicates. Written in Rust.
 
-Status: early. Local filesystem scanning and deduplication work, and every action is guarded by a safety check against the disk. Remotes reachable through rclone can be scanned, and duplicates on them deleted when you mark the remote read-write. Google Takeout and exporter zips (local, or in a cloud through rclone) can be scanned read-only. SmugMug is not usable yet (see [Roadmap](#roadmap)).
+Status: early. Local filesystem scanning and deduplication work, and every action is guarded by a safety check against the disk. Remotes reachable through rclone can be scanned, and duplicates on them deleted when you mark the remote read-write. Google Takeout and exporter zips (local, or in a cloud through rclone) can be scanned read-only. SmugMug is scanned as an rclone remote, using an rclone build that wupdedup's Nix package patches with SmugMug support (rclone PR #9963 plus a read-only `permissions` option); see [docs/DRY-RUN.md](docs/DRY-RUN.md).
 
 ## What it does
 
@@ -111,7 +111,6 @@ Settings are read from, highest precedence first:
 | `journal_file` | `WUPDEDUP_JOURNAL_FILE` | `<db_file>.journal.db` |
 | `profile.enabled` | `WUPDEDUP_PROFILE__ENABLED` | `false` |
 | `local.root_path` | `WUPDEDUP_LOCAL__ROOT_PATH` | none |
-| `smugmug.api_key` etc. | `WUPDEDUP_SMUGMUG__API_KEY` etc. | none |
 | `similarity.phash_threshold` | `WUPDEDUP_SIMILARITY__PHASH_THRESHOLD` | `8` (bits of 64; at most 16; 0 lists only equal hashes) |
 
 Nested keys use a double underscore after the section name. `RUST_LOG`, when set, overrides the log level. `--profile` logs the total run time.
@@ -155,7 +154,7 @@ Local zips are read in place: each member is hashed (BLAKE3, MD5, SHA-1, plus th
 
 Nothing inside an archive is ever deleted, moved or used as the kept copy: plans contain no actions on archive files, and `apply` refuses any that are written in by hand. A local file that also exists in an archive is reported as the same file in two sources (with the archive's provenance) and is not acted on because of it; duplicates inside one archive are reported only.
 
-`wupdedup scan` without `--local`, or `wupdedup` with no command, scans every configured source. A `[smugmug]` section is accepted (see `config.smugmug.example.toml`), but only `mock_mode = true` works today: the real client has no OAuth signing yet and fails with an error.
+`wupdedup scan` without `--local`, or `wupdedup` with no command, scans every configured source. SmugMug is an `[[rclone]]` remote (`name = "smugmug"`, `remote = "smugmug:"`); the old `[smugmug]` section and `WUPDEDUP_SMUGMUG__*` variables are refused with a pointer to it.
 
 ## Limitations
 
@@ -169,7 +168,7 @@ Nothing inside an archive is ever deleted, moved or used as the kept copy: plans
 
 Planned, not implemented:
 
-- SmugMug through rclone.
+- Drop the rclone patch once SmugMug support (rclone PR #9963) and the `permissions` option are released upstream.
 - Tar archives; Takeout sidecar metadata and MD5 for zips in a cloud.
 - An `undo` command over the journal.
 - A threshold for similar images measured on real photos, perceptual hashes for HEIC/AVIF/RAW and for zips in a cloud, and rotation-invariant matching.

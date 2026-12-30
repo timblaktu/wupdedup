@@ -105,7 +105,6 @@ impl TestFixture {
             local: Some(LocalConfig {
                 root_path: self.root_path.clone(),
             }),
-            smugmug: None,
             rclone: Vec::new(),
             archive: Vec::new(),
             similarity: Default::default(),
